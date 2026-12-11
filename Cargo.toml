@@ -172,11 +172,3 @@ netem = { package = "str0m-netem", version = "0.5.0", path = "crates/netem" }
 
 # dummy package that enables "_internal_test_exports"
 _str0m_test = { path = "crates/_str0m_test" }
-
-[[example]]
-name = "chat"
-required-features = ["examples"]
-
-[[example]]
-name = "http-post"
-required-features = ["examples"]
