@@ -13,16 +13,18 @@ rust-version = "1.89.0"
 
 [features]
 vendored = ["openssl/vendored"]
-dimpl = ["dep:dimpl"]
+dimpl = ["dep:dimpl", "dep:foreign-types", "dep:zeroize"]
 fips140 = []
 
 [dependencies]
 tracing.workspace = true
 str0m-proto = { workspace = true, features = ["dtls", "openssl"] }
-openssl.workspace = true
+openssl = "0.10.81"
 openssl-sys.workspace = true
 libc.workspace = true
 dimpl = { workspace = true, optional = true }
+foreign-types = { version = "0.3", optional = true }
+zeroize = { version = "1", optional = true }
 
 [dev-dependencies]
 arrayvec = "0.7"

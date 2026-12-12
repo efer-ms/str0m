@@ -10,8 +10,10 @@ mod hash;
 mod hmac;
 mod kx_group;
 mod sign;
-#[cfg(not(feature = "fips140"))]
+#[cfg(any(ossl350, not(feature = "fips140")))]
 mod x25519;
+#[cfg(ossl350)]
+mod x25519_mlkem768;
 
 use dimpl::crypto::{CryptoProvider, SecureRandom};
 
