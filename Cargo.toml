@@ -61,7 +61,7 @@ time = "0.3.47"
 base64ct = "1"
 
 # Proto dependencies
-openssl = "0.10.78"
+openssl = "0.10.81"
 
 # IS dependencies
 crc = "3"
@@ -76,6 +76,8 @@ ctr = "0.10"
 p256 = { version = "0.14", features = ["ecdh"] }
 sha2 = "0.11"
 openssl-sys = "0.9.80"
+foreign-types = "0.3"
+zeroize = "1"
 libc = "0.2"
 der = "0.8"
 pkcs8 = { version = "0.11", features = ["pem"] }
