@@ -2021,6 +2021,7 @@ dependencies = [
  "swift-rs",
  "time",
  "x509-cert",
+ "zeroize",
 ]
 
 [[package]]

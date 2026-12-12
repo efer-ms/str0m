@@ -28,10 +28,14 @@ x509-cert.workspace = true
 
 # Constant-time comparison for crypto
 subtle.workspace = true
+zeroize = "1"
 
 [build-dependencies]
 sha2.workspace = true
 swift-rs = { version = "1.0.9", features = ["build"] }
+
+[dev-dependencies]
+dimpl = { workspace = true, features = ["aws-lc-rs"] }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
