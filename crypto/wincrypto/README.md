@@ -16,12 +16,14 @@ The `dimpl` feature in this crate is retained for compatibility; dimpl is always
 
 ## Hybrid key exchange
 
-When Windows CNG exposes `BCryptEncapsulate` and `BCryptDecapsulate`, DTLS 1.3
+When Windows CNG exposes `BCryptEncapsulate` and `BCryptDecapsulate` and
+the provider can generate both ML-KEM-768 and X25519 keys, DTLS 1.3
 prefers X25519MLKEM768 (RFC 10024): ML-KEM-768 and X25519 with concatenated raw
 shares and secrets. The KEM entry points are resolved dynamically, so older
 Windows versions can still load the library and use classical key exchange.
-Native ML-KEM must also be supported by the installed CNG provider; failures
-initializing or using it are returned as errors, not hidden by classical fallback.
+If ML-KEM-768 is unavailable, the provider offers only classical groups. If
+X25519 is unavailable, it offers only P384 and P256. Once an exchange starts,
+errors are returned without retrying with a weaker group.
 
 The preference order is hybrid, X25519, P384, then P256. Standalone X25519 is
 excluded by `fips140`, but hybrid remains enabled when available. ML-KEM is

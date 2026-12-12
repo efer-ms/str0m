@@ -183,8 +183,17 @@ impl std::fmt::Debug for HybridKeyExchange {
 mod tests {
     use super::*;
 
+    fn hybrid_available() -> bool {
+        crate::dimpl_provider::kx_group::kx_groups()
+            .iter()
+            .any(|group| group.name() == NamedGroup::X25519MLKEM768)
+    }
+
     #[test]
     fn roundtrip() {
+        if !hybrid_available() {
+            return;
+        }
         let client = KX_GROUP_X25519_MLKEM768.start_exchange(Buf::new()).unwrap();
         assert_eq!(client.pub_key().len(), ENCAPSULATION_KEY_LEN + X25519_LEN);
         let mut server_share = Buf::new();
@@ -201,6 +210,9 @@ mod tests {
 
     #[test]
     fn invalid_shares_leave_outputs_unchanged() {
+        if !hybrid_available() {
+            return;
+        }
         for len in [
             0,
             ENCAPSULATION_KEY_LEN + X25519_LEN - 1,
@@ -235,6 +247,9 @@ mod tests {
 
     #[test]
     fn noncanonical_kem_key_is_rejected() {
+        if !hybrid_available() {
+            return;
+        }
         let client = KX_GROUP_X25519_MLKEM768.start_exchange(Buf::new()).unwrap();
         let mut share = client.pub_key().to_vec();
         share[..ENCAPSULATION_KEY_LEN].fill(0xff);

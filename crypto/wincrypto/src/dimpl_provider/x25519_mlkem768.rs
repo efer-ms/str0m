@@ -19,8 +19,8 @@ use zeroize::Zeroizing;
 use super::x25519::KX_GROUP_X25519;
 use crate::WinCryptoError;
 
-pub(super) fn is_available() -> bool {
-    KEM_API.is_some()
+pub(super) fn mlkem_available() -> bool {
+    KEM_API.is_some() && generate_key().is_ok()
 }
 
 static KEM_API: LazyLock<Option<KemApi>> = LazyLock::new(|| {
@@ -363,24 +363,17 @@ impl std::fmt::Debug for HybridKeyExchange {
 mod tests {
     use super::*;
 
+    fn is_available() -> bool {
+        super::super::default_provider()
+            .kx_groups
+            .iter()
+            .any(|group| group.name() == NamedGroup::X25519MLKEM768)
+    }
+
     #[test]
     fn hybrid_roundtrip_or_unavailable() {
         let group = &KX_GROUP_X25519_MLKEM768;
-        if !is_available() {
-            assert!(matches!(
-                group.start_exchange(Buf::new()),
-                Err(CryptoError::UnsupportedKeyExchangeGroup(
-                    NamedGroup::X25519MLKEM768
-                ))
-            ));
-            assert!(
-                !super::super::default_provider()
-                    .kx_groups
-                    .iter()
-                    .any(|group| group.name() == NamedGroup::X25519MLKEM768)
-            );
-            eprintln!("Native CNG KEM entry points are unavailable; checking classical groups");
-        }
+        assert_eq!(is_available(), group.start_exchange(Buf::new()).is_ok());
         for group in super::super::default_provider().kx_groups {
             let client = group.start_exchange(Buf::new()).unwrap();
             let mut server_share = Buf::new();
