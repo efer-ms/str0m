@@ -306,14 +306,26 @@ impl SupportedKxGroup for P384 {
     }
 }
 
-#[cfg(not(feature = "fips140"))]
-pub(super) static ALL_KX_GROUPS: &[&dyn SupportedKxGroup] = &[
+pub(super) fn kx_groups() -> &'static [&'static dyn SupportedKxGroup] {
+    if !super::x25519_mlkem768::is_available() {
+        return CLASSICAL_KX_GROUPS;
+    }
+    ALL_KX_GROUPS
+}
+
+static CLASSICAL_KX_GROUPS: &[&dyn SupportedKxGroup] = &[
+    #[cfg(not(feature = "fips140"))]
     &super::x25519::KX_GROUP_X25519,
-    &KX_GROUP_P256,
     &KX_GROUP_P384,
+    &KX_GROUP_P256,
 ];
-#[cfg(feature = "fips140")]
-pub(super) static ALL_KX_GROUPS: &[&dyn SupportedKxGroup] = &[&KX_GROUP_P256, &KX_GROUP_P384];
+static ALL_KX_GROUPS: &[&dyn SupportedKxGroup] = &[
+    &super::x25519_mlkem768::KX_GROUP_X25519_MLKEM768,
+    #[cfg(not(feature = "fips140"))]
+    &super::x25519::KX_GROUP_X25519,
+    &KX_GROUP_P384,
+    &KX_GROUP_P256,
+];
 
 static KX_GROUP_P256: P256 = P256;
 static KX_GROUP_P384: P384 = P384;

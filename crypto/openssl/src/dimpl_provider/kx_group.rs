@@ -147,14 +147,14 @@ impl SupportedKxGroup for P384 {
 static KX_GROUP_P256: P256 = P256;
 static KX_GROUP_P384: P384 = P384;
 
-#[cfg(not(feature = "fips140"))]
 pub(super) static ALL_KX_GROUPS: &[&dyn SupportedKxGroup] = &[
-    &KX_GROUP_P256,
-    &KX_GROUP_P384,
+    #[cfg(ossl350)]
+    &super::x25519_mlkem768::KX_GROUP_X25519_MLKEM768,
+    #[cfg(all(ossl350, feature = "fips140"))]
     &super::x25519::KX_GROUP_X25519,
+    &KX_GROUP_P384,
+    &KX_GROUP_P256,
 ];
-#[cfg(feature = "fips140")]
-pub(super) static ALL_KX_GROUPS: &[&dyn SupportedKxGroup] = &[&KX_GROUP_P256, &KX_GROUP_P384];
 
 #[cfg(test)]
 mod tests {
@@ -267,6 +267,12 @@ mod tests {
         assert!(names.contains(&NamedGroup::Secp384r1));
         #[cfg(not(feature = "fips140"))]
         assert!(names.contains(&NamedGroup::X25519));
+        #[cfg(feature = "fips140")]
+        assert!(!names.contains(&NamedGroup::X25519));
+        #[cfg(ossl350)]
+        assert_eq!(names[0], NamedGroup::X25519MLKEM768);
+        #[cfg(not(ossl350))]
+        assert!(!names.contains(&NamedGroup::X25519MLKEM768));
     }
 
     /// SupportedKxGroup trait produces working exchanges for all groups.
@@ -274,16 +280,19 @@ mod tests {
     fn all_kx_groups_produce_working_exchanges() {
         for group in ALL_KX_GROUPS {
             let alice = group.start_exchange(Buf::new()).unwrap();
-            let bob = group.start_exchange(Buf::new()).unwrap();
-
-            let bob_pub = bob.pub_key().to_vec();
-            let alice_pub = alice.pub_key().to_vec();
-
+            let mut bob_pub = Buf::new();
+            let mut bob_secret = Buf::new();
+            if group.name() == NamedGroup::X25519MLKEM768 {
+                group
+                    .complete_exchange(alice.pub_key(), &mut bob_pub, &mut bob_secret)
+                    .unwrap();
+            } else {
+                let bob = group.start_exchange(Buf::new()).unwrap();
+                bob_pub.extend_from_slice(bob.pub_key());
+                bob.complete(alice.pub_key(), &mut bob_secret).unwrap();
+            }
             let mut alice_secret = Buf::new();
             alice.complete(&bob_pub, &mut alice_secret).unwrap();
-
-            let mut bob_secret = Buf::new();
-            bob.complete(&alice_pub, &mut bob_secret).unwrap();
 
             assert_eq!(
                 alice_secret.as_ref(),
