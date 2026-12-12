@@ -22,6 +22,17 @@ separate but may become the only implementation in the future.
 str0m = { version = "0.14", default-features = false, features = ["openssl-dimpl"] }
 ```
 
+With OpenSSL 3.5 or later, the dimpl backend prefers X25519MLKEM768 hybrid
+post-quantum key exchange for DTLS 1.3. Classical groups remain available for
+older peers and DTLS 1.2. Hybrid key exchange is unavailable when building
+against older OpenSSL versions.
+
+**FIPS note:** X25519MLKEM768 is also enabled with `fips140`. Although ML-KEM is
+standardized in FIPS 203, its X25519 component is not a FIPS-approved key exchange,
+so this hybrid is an exception to the feature's usual algorithm restrictions.
+Enabling `fips140` does not make hybrid key exchange FIPS 140 compliant; a strict
+OpenSSL FIPS provider may reject it. Standalone X25519 remains excluded.
+
 ## Advanced: Direct usage
 
 For advanced use cases, you can use this crate directly without enabling the feature flag:
