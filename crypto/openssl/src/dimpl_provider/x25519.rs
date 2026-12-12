@@ -1,7 +1,7 @@
 //! X25519 key exchange using OpenSSL.
 //!
-//! This module is compiled out when the `fips140` feature is enabled,
-//! since X25519 is not NIST approved (SP 800-56A).
+//! Standalone X25519 is excluded by `fips140`, since it is not NIST approved
+//! (SP 800-56A). On OpenSSL 3.5+, it is still used by X25519MLKEM768.
 
 use dimpl::crypto::{ActiveKeyExchange, Buf, NamedGroup, SupportedKxGroup};
 use dimpl::{CryptoError, CryptoOperation};
