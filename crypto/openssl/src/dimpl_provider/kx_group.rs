@@ -150,7 +150,7 @@ static KX_GROUP_P384: P384 = P384;
 pub(super) static ALL_KX_GROUPS: &[&dyn SupportedKxGroup] = &[
     #[cfg(ossl350)]
     &super::x25519_mlkem768::KX_GROUP_X25519_MLKEM768,
-    #[cfg(all(ossl250, feature = "fips140"))]
+    #[cfg(all(ossl350, feature = "fips140"))]
     &super::x25519::KX_GROUP_X25519,
     &KX_GROUP_P384,
     &KX_GROUP_P256,

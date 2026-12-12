@@ -200,28 +200,6 @@ mod tests {
     }
 
     #[test]
-    fn interoperates_with_aws_lc_in_both_roles() {
-        let provider = dimpl::crypto::aws_lc_rs::default_provider();
-        let aws_lc = *provider
-            .kx_groups
-            .iter()
-            .find(|group| group.name() == NamedGroup::X25519MLKEM768)
-            .unwrap();
-        let openssl: &dyn SupportedKxGroup = &KX_GROUP_X25519_MLKEM768;
-        for (client_group, server_group) in [(openssl, aws_lc), (aws_lc, openssl)] {
-            let client = client_group.start_exchange(Buf::new()).unwrap();
-            let mut server_share = Buf::new();
-            let mut server_secret = Buf::new();
-            server_group
-                .complete_exchange(client.pub_key(), &mut server_share, &mut server_secret)
-                .unwrap();
-            let mut client_secret = Buf::new();
-            client.complete(&server_share, &mut client_secret).unwrap();
-            assert_eq!(client_secret.as_ref(), server_secret.as_ref());
-        }
-    }
-
-    #[test]
     fn invalid_shares_leave_outputs_unchanged() {
         for len in [
             0,

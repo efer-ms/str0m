@@ -28,4 +28,3 @@ zeroize = { version = "1", optional = true }
 
 [dev-dependencies]
 arrayvec = "0.7"
-dimpl = { workspace = true, features = ["aws-lc-rs"] }

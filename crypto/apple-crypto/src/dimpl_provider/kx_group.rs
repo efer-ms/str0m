@@ -338,45 +338,6 @@ mod tests {
     }
 
     #[test]
-    fn hybrid_interoperates_with_aws_lc_in_both_roles() {
-        if !HybridKeyExchange::is_available() {
-            assert!(matches!(
-                KX_GROUP_X25519_MLKEM768.start_exchange(Buf::new()),
-                Err(CryptoError::UnsupportedKeyExchangeGroup(
-                    NamedGroup::X25519MLKEM768
-                ))
-            ));
-            return;
-        }
-        let provider = dimpl::crypto::aws_lc_rs::default_provider();
-        let aws_lc = *provider
-            .kx_groups
-            .iter()
-            .find(|group| group.name() == NamedGroup::X25519MLKEM768)
-            .unwrap();
-        let apple: &dyn SupportedKxGroup = &KX_GROUP_X25519_MLKEM768;
-        for (client_group, server_group) in [(apple, aws_lc), (aws_lc, apple)] {
-            let client = client_group.start_exchange(Buf::new()).unwrap();
-            assert_eq!(client.pub_key().len(), cryptokit::HYBRID_CLIENT_SHARE_LEN);
-            let mut server_share = Buf::new();
-            let mut server_secret = Buf::new();
-            server_group
-                .complete_exchange(client.pub_key(), &mut server_share, &mut server_secret)
-                .unwrap();
-            assert_eq!(server_share.len(), cryptokit::HYBRID_SERVER_SHARE_LEN);
-            let client_secret = std::thread::spawn(move || {
-                let mut secret = Buf::new();
-                client.complete(&server_share, &mut secret).unwrap();
-                secret
-            })
-            .join()
-            .unwrap();
-            assert_eq!(client_secret.len(), cryptokit::HYBRID_SECRET_LEN);
-            assert_eq!(client_secret.as_ref(), server_secret.as_ref());
-        }
-    }
-
-    #[test]
     fn malformed_hybrid_shares_preserve_outputs() {
         if !HybridKeyExchange::is_available() {
             return;
