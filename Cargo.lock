@@ -2094,6 +2094,7 @@ dependencies = [
  "str0m-proto",
  "windows",
  "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]

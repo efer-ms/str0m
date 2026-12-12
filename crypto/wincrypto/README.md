@@ -14,6 +14,22 @@ str0m = { version = "0.23", default-features = false, features = ["wincrypto"] }
 The `wincrypto-dimpl` feature in str0m remains an alias for `wincrypto`.
 The `dimpl` feature in this crate is retained for compatibility; dimpl is always enabled.
 
+## Hybrid key exchange
+
+When Windows CNG exposes `BCryptEncapsulate` and `BCryptDecapsulate`, DTLS 1.3
+prefers X25519MLKEM768 (RFC 10024): ML-KEM-768 and X25519 with concatenated raw
+shares and secrets. The KEM entry points are resolved dynamically, so older
+Windows versions can still load the library and use classical key exchange.
+Native ML-KEM must also be supported by the installed CNG provider; failures
+initializing or using it are returned as errors, not hidden by classical fallback.
+
+The preference order is hybrid, X25519, P384, then P256. Standalone X25519 is
+excluded by `fips140`, but hybrid remains enabled when available. ML-KEM is
+standardized in FIPS 203; the hybrid's X25519 component is not FIPS-approved.
+RFC 10024 section 5 explains how the hybrid can permit FIPS-approved derivation
+when the ML-KEM implementation is certified. The `fips140` flag alone does not
+establish compliance, and Windows cryptographic policy may reject the operation.
+
 ## Advanced: Direct usage
 
 For advanced use cases, you can use this crate directly without enabling the feature flag:
