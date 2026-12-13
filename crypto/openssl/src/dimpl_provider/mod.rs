@@ -3,16 +3,16 @@
 //! This module implements the dimpl crypto provider traits using
 //! OpenSSL for cryptographic operations.
 
-#[cfg(not(feature = "fips140"))]
+#[cfg(not(any(feature = "fips140", osslconf = "OPENSSL_NO_CHACHA")))]
 mod chacha20;
 mod cipher_suite;
 mod hash;
 mod hmac;
 mod kx_group;
 mod sign;
-#[cfg(any(ossl350, not(feature = "fips140")))]
+#[cfg(any(ossl300, not(feature = "fips140")))]
 mod x25519;
-#[cfg(ossl350)]
+#[cfg(ossl300)]
 mod x25519_mlkem768;
 
 use dimpl::crypto::{CryptoProvider, SecureRandom};

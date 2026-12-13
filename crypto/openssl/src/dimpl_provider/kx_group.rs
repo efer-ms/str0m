@@ -148,7 +148,7 @@ static KX_GROUP_P256: P256 = P256;
 static KX_GROUP_P384: P384 = P384;
 
 static ALL_KX_GROUPS: &[&dyn SupportedKxGroup] = &[
-    #[cfg(ossl350)]
+    #[cfg(ossl300)]
     &super::x25519_mlkem768::KX_GROUP_X25519_MLKEM768,
     #[cfg(not(feature = "fips140"))]
     &super::x25519::KX_GROUP_X25519,
@@ -156,8 +156,8 @@ static ALL_KX_GROUPS: &[&dyn SupportedKxGroup] = &[
     &KX_GROUP_P256,
 ];
 
-#[cfg(ossl350)]
-fn key_type_available(name: &std::ffi::CStr) -> bool {
+#[cfg(ossl300)]
+pub(super) fn key_type_available(name: &std::ffi::CStr) -> bool {
     openssl::init();
     // Null context and property query use the same provider settings as the exchange.
     let ctx = unsafe {
@@ -177,13 +177,13 @@ fn key_type_available(name: &std::ffi::CStr) -> bool {
 }
 
 pub(super) fn kx_groups() -> &'static [&'static dyn SupportedKxGroup] {
-    #[cfg(ossl350)]
+    #[cfg(ossl300)]
     {
         if !key_type_available(c"X25519") {
             static EC_GROUPS: &[&dyn SupportedKxGroup] = &[&KX_GROUP_P384, &KX_GROUP_P256];
             return EC_GROUPS;
         }
-        if !key_type_available(c"ML-KEM-768") {
+        if !super::x25519_mlkem768::is_available() {
             return &ALL_KX_GROUPS[1..];
         }
     }
@@ -306,16 +306,23 @@ mod tests {
         );
         #[cfg(feature = "fips140")]
         assert!(!names.contains(&NamedGroup::X25519));
-        #[cfg(ossl350)]
+        #[cfg(ossl300)]
         {
             let hybrid = &super::super::x25519_mlkem768::KX_GROUP_X25519_MLKEM768;
-            if hybrid.start_exchange(Buf::new()).is_ok() {
+            if key_type_available(c"X25519") && key_type_available(c"ML-KEM-768") {
+                let client = hybrid.start_exchange(Buf::new()).unwrap();
+                let mut server_share = Buf::new();
+                let mut server_secret = Buf::new();
+                hybrid
+                    .complete_exchange(client.pub_key(), &mut server_share, &mut server_secret)
+                    .unwrap();
+                client.complete(&server_share, &mut Buf::new()).unwrap();
                 assert_eq!(names[0], NamedGroup::X25519MLKEM768);
             } else {
                 assert!(!names.contains(&NamedGroup::X25519MLKEM768));
             }
         }
-        #[cfg(not(ossl350))]
+        #[cfg(not(ossl300))]
         assert!(!names.contains(&NamedGroup::X25519MLKEM768));
     }
 

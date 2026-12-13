@@ -1,8 +1,10 @@
-//! X25519MLKEM768 key exchange using OpenSSL 3.5 or later.
+//! X25519MLKEM768 key exchange using OpenSSL 3.0+ provider APIs.
+
+use std::sync::OnceLock;
 
 use dimpl::crypto::{ActiveKeyExchange, Buf, NamedGroup, SupportedKxGroup};
 use dimpl::{CryptoError, CryptoOperation};
-use foreign_types::ForeignTypeRef;
+use foreign_types::ForeignType;
 use openssl::pkey::{KeyType, PKey, Private};
 use openssl::pkey_ctx::PkeyCtx;
 use zeroize::Zeroizing;
@@ -25,15 +27,16 @@ impl SupportedKxGroup for X25519MlKem768 {
     }
 
     fn start_exchange(&self, mut buf: Buf) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
-        let mut seed = Zeroizing::new([0; 64]);
-        openssl::rand::rand_bytes(seed.as_mut())
+        let decapsulation_key = generate_decapsulation_key()
             .map_err(|_| CryptoError::OperationFailed(CryptoOperation::GenerateEphemeralKey))?;
-        let decapsulation_key =
-            PKey::private_key_from_seed(None, KeyType::ML_KEM_768, None, seed.as_ref())
-                .map_err(|_| CryptoError::OperationFailed(CryptoOperation::GenerateEphemeralKey))?;
         let encapsulation_key = decapsulation_key
             .raw_public_key()
             .map_err(|_| CryptoError::OperationFailed(CryptoOperation::ComputePublicKey))?;
+        if encapsulation_key.len() != ENCAPSULATION_KEY_LEN {
+            return Err(CryptoError::OperationFailed(
+                CryptoOperation::ComputePublicKey,
+            ));
+        }
         let x25519 = KX_GROUP_X25519.start_exchange(Buf::new())?;
 
         buf.clear();
@@ -90,6 +93,55 @@ impl SupportedKxGroup for X25519MlKem768 {
         public_key.extend_from_slice(&x25519_public);
         Ok(())
     }
+}
+
+fn generate_decapsulation_key() -> Result<PKey<Private>, openssl::error::ErrorStack> {
+    openssl::init();
+    let ctx = unsafe {
+        openssl_sys::EVP_PKEY_CTX_new_from_name(
+            std::ptr::null_mut(),
+            c"ML-KEM-768".as_ptr(),
+            std::ptr::null(),
+        )
+    };
+    if ctx.is_null() {
+        return Err(openssl::error::ErrorStack::get());
+    }
+    // Own the context before any fallible operation so early returns free it.
+    let mut ctx = unsafe { PkeyCtx::<Private>::from_ptr(ctx) };
+    ctx.keygen_init()?;
+    ctx.keygen()
+}
+
+pub(super) fn is_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| match check_available() {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::debug!(%error, "OpenSSL hybrid key exchange unavailable");
+            false
+        }
+    })
+}
+
+fn check_available() -> Result<(), CryptoError> {
+    // A fetch alone does not establish support for key generation, import, or KEM operations.
+    let client = KX_GROUP_X25519_MLKEM768.start_exchange(Buf::new())?;
+    let mut server_share = Buf::new();
+    let mut server_secret = Buf::new();
+    KX_GROUP_X25519_MLKEM768.complete_exchange(
+        client.pub_key(),
+        &mut server_share,
+        &mut server_secret,
+    )?;
+    let mut client_secret = Buf::new();
+    client.complete(&server_share, &mut client_secret)?;
+    if client_secret.len() != 2 * SECRET_LEN || client_secret.as_ref() != server_secret.as_ref() {
+        return Err(CryptoError::OperationFailed(
+            CryptoOperation::CompleteKeyExchange,
+        ));
+    }
+    Ok(())
 }
 
 struct HybridKeyExchange {
@@ -184,9 +236,76 @@ mod tests {
     use super::*;
 
     fn hybrid_available() -> bool {
-        crate::dimpl_provider::kx_group::kx_groups()
-            .iter()
-            .any(|group| group.name() == NamedGroup::X25519MLKEM768)
+        super::super::kx_group::key_type_available(c"X25519")
+            && super::super::kx_group::key_type_available(c"ML-KEM-768")
+    }
+
+    #[test]
+    fn availability_is_cached() {
+        const CHILD_ENV: &str = "STR0M_TEST_HYBRID_CACHE";
+        if let Ok(mode) = std::env::var(CHILD_ENV) {
+            unsafe extern "C" {
+                fn EVP_set_default_properties(
+                    ctx: *mut openssl_sys::OSSL_LIB_CTX,
+                    properties: *const std::ffi::c_char,
+                ) -> std::ffi::c_int;
+            }
+            let set_properties = |properties: &std::ffi::CStr| {
+                assert_eq!(
+                    unsafe {
+                        EVP_set_default_properties(std::ptr::null_mut(), properties.as_ptr())
+                    },
+                    1
+                );
+            };
+            openssl::init();
+            let initially_available = mode == "available";
+            if !initially_available {
+                set_properties(c"provider=str0m-nonexistent-provider");
+            }
+            assert_eq!(is_available(), initially_available);
+            set_properties(if initially_available {
+                c"provider=str0m-nonexistent-provider"
+            } else {
+                c""
+            });
+            assert_eq!(check_available().is_ok(), !initially_available);
+            assert_eq!(is_available(), initially_available);
+            return;
+        }
+        if !hybrid_available() {
+            return;
+        }
+        // Provider properties are process-global; isolate changes from parallel tests.
+        for mode in ["available", "unavailable"] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "dimpl_provider::x25519_mlkem768::tests::availability_is_cached",
+                ])
+                .env(CHILD_ENV, mode)
+                .status()
+                .unwrap();
+            assert!(status.success(), "cache test failed for {mode}");
+        }
+    }
+
+    #[test]
+    fn provider_key_generation() {
+        if !hybrid_available() {
+            return;
+        }
+        let first = generate_decapsulation_key()
+            .unwrap()
+            .raw_public_key()
+            .unwrap();
+        let second = generate_decapsulation_key()
+            .unwrap()
+            .raw_public_key()
+            .unwrap();
+        assert_eq!(first.len(), ENCAPSULATION_KEY_LEN);
+        assert_ne!(first, second);
+        check_available().unwrap();
     }
 
     #[test]
