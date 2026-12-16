@@ -49,6 +49,20 @@ pub(crate) struct RtcSctp {
     assoc: Option<Association>,
     // Sorted by `id` so lookups can binary search. Keep it that way.
     entries: Vec<StreamEntry>,
+    /// Conservative sticky flag: false only after `do_poll()` drains to `None`.
+    needs_poll: bool,
+    /// Stream IDs with pending work (open, close, threshold update, or readable data).
+    pending_entries: VecDeque<u16>,
+    /// Stream IDs in `AwaitOpen` waiting for a blocked reset handshake to finish.
+    retry_open_entries: Vec<u16>,
+    /// Next wakeup deadline while `retry_open_entries` is non-empty.
+    next_retry_at: Option<Instant>,
+    /// Stream IDs that have had data written and may currently hold buffered bytes.
+    buffered_streams: Vec<u16>,
+    /// Whether any entry in `entries` is `Closed` and needs compaction.
+    has_closed_entries: bool,
+    /// Cached result of `assoc.poll_timeout()`.
+    cached_assoc_timeout: CachedTimeout,
     // Stream ids that still owe a `StreamEvent::ResetComplete`,
     // thos ids needs to be held back from reuse.
     reset_pending: HashSet<u16>,
@@ -67,6 +81,19 @@ pub(crate) struct RtcSctp {
     max_buffered_amount: usize,
     #[cfg(test)]
     max_payload_size: usize,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+enum CachedTimeout {
+    #[default]
+    Dirty,
+    Clean(Option<Instant>),
+}
+
+impl CachedTimeout {
+    fn invalidate(&mut self) {
+        *self = CachedTimeout::Dirty;
+    }
 }
 
 /// This is okay because there is no way for a user of Rtc to interact with the Sctp subsystem
@@ -106,6 +133,10 @@ struct StreamEntry {
     /// If the queued outgoing data drops below this threshold, Rtc is to emit an
     /// event to the user.
     buffered_threshold: BufferedThresholdConfig,
+    /// Whether `self.id` is currently queued in `RtcSctp::pending_entries`.
+    in_pending: bool,
+    /// Whether `self.id` is currently listed in `RtcSctp::buffered_streams`.
+    has_buffered: bool,
 }
 
 #[derive(Debug)]
@@ -314,6 +345,13 @@ impl RtcSctp {
             handle: AssociationHandle(0), // temporary
             assoc: None,
             entries: Vec::new(),
+            needs_poll: false,
+            pending_entries: VecDeque::new(),
+            retry_open_entries: Vec::new(),
+            next_retry_at: None,
+            buffered_streams: Vec::new(),
+            has_closed_entries: false,
+            cached_assoc_timeout: CachedTimeout::Dirty,
             reset_pending: HashSet::new(),
             reset_complete: VecDeque::new(),
             pushed_back_transmit: None,
@@ -412,6 +450,9 @@ impl RtcSctp {
             // Normal server path: wait for the remote to initiate.
             set_state(&mut self.state, RtcSctpState::AwaitRemoteAssociation);
         }
+
+        self.needs_poll = true;
+        self.cached_assoc_timeout.invalidate();
 
         Ok(())
     }
@@ -514,6 +555,8 @@ impl RtcSctp {
 
     /// Opens a new stream.
     pub fn open_stream(&mut self, id: u16, config: ChannelConfig) {
+        self.cached_assoc_timeout.invalidate();
+
         // The channel might already have arrived via SCTP, and if it is negotiated out-of-band
         // we are waiting for the configuration.
         let entry = stream_entry(
@@ -530,6 +573,7 @@ impl RtcSctp {
         if entry.config.is_some() {
             warn!("Stream is already configured: {}", id);
             entry.do_close = true;
+            self.mark_pending(id);
             return;
         } else {
             entry.config = Some(config);
@@ -550,20 +594,25 @@ impl RtcSctp {
                 // still AwaitConfig. Close the channel gracefully instead of panicking.
                 let Some(assoc) = self.assoc.as_mut() else {
                     entry.do_close = true;
+                    self.mark_pending(id);
                     return;
                 };
                 let Ok(mut stream) = assoc.stream(entry.id) else {
                     entry.do_close = true;
+                    self.mark_pending(id);
                     return;
                 };
 
                 if !entry.configure_reliability(&mut stream) {
+                    self.mark_pending(id);
                     return;
                 }
 
                 entry.set_state(StreamEntryState::Open);
             }
         }
+
+        self.mark_pending(id);
     }
 
     /// Close stream.
@@ -573,6 +622,8 @@ impl RtcSctp {
 
             // Explicitly close the sctp stream to allow re-use of the same id.
             let _ = self.sctp_propagate_close(id);
+            self.mark_pending(id);
+            self.cached_assoc_timeout.invalidate();
         }
     }
 
@@ -585,7 +636,10 @@ impl RtcSctp {
             return Ok(());
         }
 
-        Ok(assoc.shutdown()?)
+        assoc.shutdown()?;
+        self.needs_poll = true;
+        self.cached_assoc_timeout.invalidate();
+        Ok(())
     }
 
     pub fn is_open(&self, id: u16) -> bool {
@@ -606,17 +660,25 @@ impl RtcSctp {
             return 0;
         };
 
-        // The amount currently buffered.
-        let total: usize = self
-            .entries
-            .iter()
-            .filter_map(|e| {
-                assoc
-                    .stream(e.id)
-                    .ok()
-                    .and_then(|s| s.buffered_amount().ok())
-            })
-            .sum();
+        // Sum only streams that have had bytes written and have not yet drained.
+        let entries = &mut self.entries;
+        let mut total = 0usize;
+        self.buffered_streams.retain(|&id| {
+            let amount = assoc
+                .stream(id)
+                .ok()
+                .and_then(|s| s.buffered_amount().ok())
+                .unwrap_or(0);
+            if amount > 0 {
+                total += amount;
+                true
+            } else {
+                if let Some(entry) = entry_by_id_mut(entries, id) {
+                    entry.has_buffered = false;
+                }
+                false
+            }
+        });
 
         self.max_buffered_amount.saturating_sub(total)
     }
@@ -651,7 +713,11 @@ impl RtcSctp {
             PayloadProtocolIdentifier::String
         };
 
-        Ok(stream.write_with_ppi(buf, ppi)?)
+        let written = stream.write_with_ppi(buf, ppi)?;
+        self.mark_buffered(id);
+        self.needs_poll = true;
+        self.cached_assoc_timeout.invalidate();
+        Ok(written)
     }
 
     pub fn buffered_amount(&mut self, id: u16) -> usize {
@@ -672,10 +738,15 @@ impl RtcSctp {
 
         // This update will be propagated on next poll.
         entry.buffered_threshold.set(threshold);
+        self.mark_pending(id);
     }
 
     pub fn handle_input(&mut self, now: Instant, data: &[u8]) {
         trace!("Handle input: {}", data.len());
+
+        self.needs_poll = true;
+        self.cached_assoc_timeout.invalidate();
+        self.requeue_retry_opens();
 
         // TODO, remove Bytes in sctp and just use &[u8].
         let data = data.to_vec().into();
@@ -718,27 +789,53 @@ impl RtcSctp {
 
         self.last_now = now;
 
-        // Remove closed entries.
-        self.entries.retain(|e| e.state != StreamEntryState::Closed);
+        // Remove closed entries only when any exist.
+        self.compact_closed_entries();
 
-        let Some(assoc) = &mut self.assoc else {
+        if self.assoc.is_none() {
             // No association can produce output. Keep the timer wake because
             // advancing last_now can move the stream-open retry deadline.
             wake.no_events();
             return;
-        };
-
-        assoc.handle_timeout(now);
-
-        // propagate events between endpoint and association.
-        while let Some(e) = assoc.poll_endpoint_event() {
-            if let Some(ae) = self.endpoint.handle_event(self.handle, e) {
-                assoc.handle_event(ae);
-            }
         }
+
+        let retry_due = self.next_retry_at.is_some_and(|t| now >= t);
+        let assoc_due = self.poll_timeout_assoc().is_some_and(|t| now >= t);
+
+        if !retry_due && !assoc_due {
+            wake.no_events();
+            wake.no_timeout();
+            return;
+        }
+
+        if retry_due {
+            self.next_retry_at =
+                (!self.retry_open_entries.is_empty()).then_some(now + STREAM_OPEN_RETRY_INTERVAL);
+            self.requeue_retry_opens();
+        }
+
+        if assoc_due {
+            if let Some(assoc) = &mut self.assoc {
+                assoc.handle_timeout(now);
+
+                // propagate events between endpoint and association.
+                while let Some(e) = assoc.poll_endpoint_event() {
+                    if let Some(ae) = self.endpoint.handle_event(self.handle, e) {
+                        assoc.handle_event(ae);
+                    }
+                }
+            }
+            self.cached_assoc_timeout.invalidate();
+        }
+
+        self.needs_poll = true;
     }
 
     pub fn poll(&mut self) -> Option<SctpEvent> {
+        if !self.needs_poll {
+            return None;
+        }
+
         let r = self.do_poll();
 
         if let Some(r) = &r {
@@ -756,13 +853,14 @@ impl RtcSctp {
         'restart: loop {
             if self.state == RtcSctpState::Uninited {
                 // Need to call `init()` before any polling starts.
+                self.needs_poll = false;
                 return None;
             }
 
             // Remove closed entries. handle_timeout() also does this, but the
             // remote can reuse a stream id (its reset handshake completed) before
             // our next timeout.
-            self.entries.retain(|e| e.state != StreamEntryState::Closed);
+            self.compact_closed_entries();
 
             if let Some(t) = self.pushed_back_transmit.take() {
                 return Some(SctpEvent::Transmit { packets: t });
@@ -779,14 +877,23 @@ impl RtcSctp {
             // Don't progress to move data between association and endpoint until we have an
             // association we want to drive forward.
             if !self.state.propagate_endpoint_to_assoc() {
+                self.needs_poll = false;
                 return None;
             }
 
-            let assoc = self.assoc.as_mut()?;
+            if self.assoc.is_none() {
+                self.needs_poll = false;
+                return None;
+            }
 
-            while let Some(e) = assoc.poll() {
+            while let Some(e) = self.assoc.as_mut().unwrap().poll() {
+                self.cached_assoc_timeout.invalidate();
+
                 if let Event::Connected = e {
-                    assoc.set_max_send_message_size(self.remote_max_message_size);
+                    self.assoc
+                        .as_mut()
+                        .unwrap()
+                        .set_max_send_message_size(self.remote_max_message_size);
                     set_state(&mut self.state, RtcSctpState::Established);
                     continue 'restart;
                 }
@@ -796,6 +903,8 @@ impl RtcSctp {
                     // No reset can complete on a dead association.
                     self.reset_pending.clear();
                     self.reset_complete.clear();
+                    self.retry_open_entries.clear();
+                    self.next_retry_at = None;
                     return Some(SctpEvent::AssociationLost);
                 }
 
@@ -808,6 +917,7 @@ impl RtcSctp {
                                 StreamEntryState::AwaitConfig,
                                 "readable/writable",
                             );
+                            self.mark_pending(id);
                         }
                         StreamEvent::Finished { id } | StreamEvent::Stopped { id, .. } => {
                             // sctp-proto unregistered it when a reset arrived.
@@ -827,6 +937,7 @@ impl RtcSctp {
                                 {
                                     debug!("Stream {} finished", id);
                                     entry.do_close = true;
+                                    self.mark_pending(id);
                                 }
                             }
                         }
@@ -835,6 +946,7 @@ impl RtcSctp {
                             debug!("Stream {} reset complete", id);
                             self.reset_pending.remove(&id);
                             self.reset_complete.push_back(id);
+                            self.requeue_retry_opens();
                         }
                         StreamEvent::BufferedAmountLow { id } => {
                             return Some(SctpEvent::BufferedAmountLow { id });
@@ -846,296 +958,15 @@ impl RtcSctp {
 
             // Must wait for association state to be established before opening streams.
             if self.state != RtcSctpState::Established {
+                self.needs_poll = false;
                 return None;
             }
 
-            for entry in self.entries.iter_mut() {
-                let want_open = entry.state == StreamEntryState::AwaitOpen;
-
-                if want_open {
-                    debug!("Open stream {}", entry.id);
-                    match assoc.open_stream(entry.id, PayloadProtocolIdentifier::Unknown) {
-                        Ok(mut s) => {
-                            entry.open_deadline = None;
-
-                            if !entry.configure_reliability(&mut s) {
-                                entry.set_state(StreamEntryState::Closed);
-                                let stream_id = entry.id;
-                                let reset_pending = self.sctp_propagate_close(stream_id);
-                                return Some(SctpEvent::Close {
-                                    id: stream_id,
-                                    reset_pending,
-                                });
-                            }
-
-                            let config = entry.config.as_ref().expect("config if AwaitOpen");
-                            let in_band = config.negotiated.is_none();
-
-                            if in_band {
-                                let dcep: DcepOpen = config.into();
-                                let mut buf = vec![0; 1500];
-                                let n = dcep.marshal_to(&mut buf);
-                                buf.truncate(n);
-
-                                match s.write_with_ppi(&buf, PayloadProtocolIdentifier::Dcep) {
-                                    Ok(l) => {
-                                        assert!(n == l);
-                                        entry.set_state(StreamEntryState::AwaitDcepAck);
-
-                                        // Start over with polling, since we might have caused
-                                        // some network traffic by writing the DcepOpen.
-                                        continue 'restart;
-                                    }
-                                    Err(e) => {
-                                        warn!(
-                                            "Failed to write DCEP open on stream {}: {:?}",
-                                            entry.id, e
-                                        );
-                                        entry.do_close = true;
-                                        entry.set_state(StreamEntryState::Closed);
-                                        let stream_id = entry.id;
-                                        let reset_pending = self.sctp_propagate_close(stream_id);
-                                        return Some(SctpEvent::Close {
-                                            id: stream_id,
-                                            reset_pending,
-                                        });
-                                    }
-                                }
-                            }
-
-                            // Continuing means we are opening the stream out-of-band.
-                        }
-                        Err(
-                            e @ (ProtoError::ErrStreamAlreadyExist
-                            | ProtoError::ErrStreamResetPending),
-                        ) => {
-                            let config = entry.config.as_ref().expect("config if AwaitOpen");
-                            let in_band = config.negotiated.is_none();
-
-                            // ErrStreamAlreadyExist has two causes:
-                            // - the remote created it by sending on it first
-                            // - a previous incarnation of the id is still registered,
-                            //   reset handshake hasn't finished
-                            let stale_incarnation = matches!(e, ProtoError::ErrStreamAlreadyExist)
-                                && assoc
-                                    .stream(entry.id)
-                                    .map(|s| !s.is_readable() && !s.is_writable())
-                                    .unwrap_or(false);
-
-                            if in_band
-                                || stale_incarnation
-                                || matches!(e, ProtoError::ErrStreamResetPending)
-                            {
-                                // RFC 6525 reset handshake for a previous
-                                // incarnation of this stream id hasn't finished yet
-                                //
-                                // - AlreadyExist clears when the remote's reciprocal reset arrives
-                                // - ResetPending when the RECONFIG-RESPONSE arrives (silently)
-                                //
-                                // In both cases,  stay in AwaitOpen and retry until past the deadline.
-                                let deadline = *entry
-                                    .open_deadline
-                                    .get_or_insert(self.last_now + STREAM_OPEN_TIMEOUT);
-
-                                if self.last_now < deadline {
-                                    debug!(
-                                        "Stream {} open blocked ({:?}), will retry",
-                                        entry.id, e
-                                    );
-                                    continue;
-                                }
-
-                                debug!("Opening stream {} failed after retries: {:?}", entry.id, e);
-                                entry.do_close = true;
-                                entry.set_state(StreamEntryState::Closed);
-                                let stream_id = entry.id;
-                                let reset_pending = self.sctp_propagate_close(stream_id);
-                                return Some(SctpEvent::Close {
-                                    id: stream_id,
-                                    reset_pending,
-                                });
-                            }
-
-                            // Continuing means we are adopting the live out-of-band stream the
-                            // remote created. It skipped the Ok branch above, so reliability
-                            // params haven't been applied to it yet.
-                            let mut stream = assoc.stream(entry.id).expect("stream that exists");
-                            if !entry.configure_reliability(&mut stream) {
-                                entry.set_state(StreamEntryState::Closed);
-                                let stream_id = entry.id;
-                                let reset_pending = self.sctp_propagate_close(stream_id);
-                                return Some(SctpEvent::Close {
-                                    id: stream_id,
-                                    reset_pending,
-                                });
-                            }
-                        }
-                        Err(e) => {
-                            warn!("Opening stream {} failed: {:?}", entry.id, e);
-                            entry.do_close = true;
-                            entry.set_state(StreamEntryState::Closed);
-                            let stream_id = entry.id;
-                            let reset_pending = self.sctp_propagate_close(stream_id);
-                            return Some(SctpEvent::Close {
-                                id: stream_id,
-                                reset_pending,
-                            });
-                        }
-                    }
-
-                    // Consider out-of-band stream open.
-                    let config = entry.config.as_ref().expect("config if AwaitOpen");
-                    let in_band = config.negotiated.is_none();
-                    assert!(!in_band);
-
-                    let label = config.label.clone();
-                    entry.set_state(StreamEntryState::Open);
-
-                    return Some(SctpEvent::Open {
-                        id: entry.id,
-                        label,
-                    });
-                }
-
-                if entry.do_close && entry.state != StreamEntryState::Closed {
-                    entry.set_state(StreamEntryState::Closed);
-                    let stream_id = entry.id;
-                    let reset_pending = self.sctp_propagate_close(stream_id);
-                    return Some(SctpEvent::Close {
-                        id: stream_id,
-                        reset_pending,
-                    });
-                }
-
-                let mut stream = match assoc.stream(entry.id) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        // This is expected on browser refresh or similar abrupt shutdown.
-                        debug!("Getting stream {} failed: {:?}", entry.id, e);
-                        entry.do_close = true;
-                        continue 'restart;
-                    }
-                };
-
-                // Propagate the desired buffered threshold.
-                // The idea is to only do this if the user has changed the value for it without
-                // incurring the cost of looking up the currently confifured value.
-                if let BufferedThresholdConfig::Desired(x) = entry.buffered_threshold {
-                    if let Err(e) = stream.set_buffered_amount_low_threshold(x) {
-                        debug!("Setting buffered_amount_low_threshold failed: {:?}", e);
-                        entry.do_close = true;
-                        entry.buffered_threshold = BufferedThresholdConfig::Unconfigured;
-                        continue 'restart;
-                    }
-
-                    entry.buffered_threshold = BufferedThresholdConfig::Configured(x);
-                }
-                match stream_read_data(&mut stream) {
-                    Ok(Some((buf, ppi))) => {
-                        if ppi != PayloadProtocolIdentifier::Dcep {
-                            // This is the normal path for incoming data.
-                            let buf = ppi_adjust_buf(buf, ppi);
-                            let binary = matches!(
-                                ppi,
-                                PayloadProtocolIdentifier::Binary
-                                    | PayloadProtocolIdentifier::BinaryEmpty
-                            );
-                            return Some(SctpEvent::Data {
-                                id: entry.id,
-                                binary,
-                                data: buf,
-                            });
-                        }
-
-                        // It's Dcep, either a DcepOpen or DcepAck.
-                        match entry.state {
-                            // We are in AwaitConfig state which means we are either going to get it via
-                            // the DcepOpen, or by an out-of-band configuration via open_stream.
-                            // This indicates we are doing in-band.
-                            StreamEntryState::AwaitConfig => {
-                                let dcep: DcepOpen = match buf.as_slice().try_into() {
-                                    Ok(v) => v,
-                                    Err(e) => {
-                                        warn!("Failed to read incoming DCEP {}: {:?}", entry.id, e);
-                                        entry.do_close = true;
-                                        continue 'restart;
-                                    }
-                                };
-
-                                if entry.config.is_none() {
-                                    entry.config = Some((&dcep).into());
-                                } else {
-                                    warn!("Received DcepOpen for configured stream: {}", entry.id);
-                                }
-
-                                // Apply DcepOpen's reliability parameters to the sctp-proto stream.
-                                // Without this, the DCEP-receiving side of an in-band channel sends
-                                // with stream defaults: ordered and fully reliable.
-                                if !entry.configure_reliability(&mut stream) {
-                                    continue 'restart;
-                                }
-
-                                let mut obuf = [0];
-                                DcepAck.marshal_to(&mut obuf);
-                                match stream.write_with_ppi(&obuf, PayloadProtocolIdentifier::Dcep)
-                                {
-                                    Ok(l) => {
-                                        assert!(obuf.len() == l);
-                                        entry.set_state(StreamEntryState::Open);
-
-                                        return Some(SctpEvent::Open {
-                                            id: entry.id,
-                                            label: dcep.label,
-                                        });
-                                    }
-                                    Err(e) => {
-                                        warn!(
-                                            "Failed to write DCEP ack on stream {}: {:?}",
-                                            entry.id, e
-                                        );
-                                        entry.do_close = true;
-                                        entry.set_state(StreamEntryState::Closed);
-                                        let stream_id = entry.id;
-                                        let reset_pending = self.sctp_propagate_close(stream_id);
-                                        return Some(SctpEvent::Close {
-                                            id: stream_id,
-                                            reset_pending,
-                                        });
-                                    }
-                                }
-                            }
-                            StreamEntryState::AwaitDcepAck => {
-                                let res: Result<DcepAck, _> = buf.as_slice().try_into();
-
-                                if let Err(e) = res {
-                                    warn!("Failed to read incoming DCEP ACK {}: {:?}", entry.id, e);
-                                    entry.do_close = true;
-                                    continue 'restart;
-                                }
-
-                                entry.set_state(StreamEntryState::Open);
-                                let config = entry.config.as_ref().expect("config when DcepAck");
-
-                                return Some(SctpEvent::Open {
-                                    id: entry.id,
-                                    label: config.label.clone(),
-                                });
-                            }
-                            _ => {
-                                warn!(
-                                    "Stream {} in wrong state when receiving DCEP: {:?}",
-                                    entry.id, entry.state
-                                );
-                                entry.do_close = true;
-                                continue 'restart;
-                            }
-                        }
-                    }
-                    Ok(None) => continue,
-                    Err(_) => {
-                        entry.do_close = true;
-                        continue 'restart;
-                    }
+            while let Some(id) = self.pending_entries.pop_front() {
+                match self.poll_pending_entry(id) {
+                    PendingOutcome::Done => continue,
+                    PendingOutcome::Restart => continue 'restart,
+                    PendingOutcome::Event(ev) => return Some(ev),
                 }
             }
 
@@ -1145,26 +976,348 @@ impl RtcSctp {
                 return Some(SctpEvent::StreamResetComplete { id });
             }
 
+            self.needs_poll = false;
             return None;
         }
     }
 
-    pub fn poll_timeout(&mut self) -> Option<Instant> {
-        let assoc_timeout = self.assoc.as_mut().and_then(|a| a.poll_timeout());
+    fn poll_pending_entry(&mut self, id: u16) -> PendingOutcome {
+        let Some(idx) = entry_index(&self.entries, id).ok() else {
+            return PendingOutcome::Done;
+        };
+        self.entries[idx].in_pending = false;
 
-        // Wakeup backstop for entries whose open_stream() is being retried.
-        //
-        // Normally no wakeup is needed: a blocked open re-attempts on the
-        // next do_poll(), and the packet that unblocks it (the peer's
-        // RECONFIG-RESPONSE or reset) itself triggers handle_input() and that poll.
-        //
-        // Returning a wakeup while any entry retries guarantees the open
-        // either resolves or fails within STREAM_OPEN_TIMEOUT.
-        let retry_timeout = self
-            .entries
-            .iter()
-            .any(|e| e.state == StreamEntryState::AwaitOpen && e.open_deadline.is_some())
-            .then(|| self.last_now + STREAM_OPEN_RETRY_INTERVAL);
+        let want_open = self.entries[idx].state == StreamEntryState::AwaitOpen;
+        if want_open {
+            return self.poll_entry_open(idx, id);
+        }
+
+        if self.entries[idx].do_close && self.entries[idx].state != StreamEntryState::Closed {
+            return self.close_entry(idx, id);
+        }
+
+        let Some(assoc) = self.assoc.as_mut() else {
+            return PendingOutcome::Done;
+        };
+
+        let mut stream = match assoc.stream(id) {
+            Ok(v) => v,
+            Err(e) => {
+                // This is expected on browser refresh or similar abrupt shutdown.
+                debug!("Getting stream {} failed: {:?}", id, e);
+                self.entries[idx].do_close = true;
+                self.mark_pending(id);
+                return PendingOutcome::Restart;
+            }
+        };
+
+        // Propagate the desired buffered threshold.
+        // The idea is to only do this if the user has changed the value for it without
+        // incurring the cost of looking up the currently configured value.
+        if let BufferedThresholdConfig::Desired(x) = self.entries[idx].buffered_threshold {
+            if let Err(e) = stream.set_buffered_amount_low_threshold(x) {
+                debug!("Setting buffered_amount_low_threshold failed: {:?}", e);
+                self.entries[idx].do_close = true;
+                self.entries[idx].buffered_threshold = BufferedThresholdConfig::Unconfigured;
+                self.mark_pending(id);
+                return PendingOutcome::Restart;
+            }
+
+            self.entries[idx].buffered_threshold = BufferedThresholdConfig::Configured(x);
+        }
+
+        match stream_read_data(&mut stream) {
+            Ok(Some((buf, ppi))) => {
+                self.cached_assoc_timeout.invalidate();
+                if ppi != PayloadProtocolIdentifier::Dcep {
+                    // This is the normal path for incoming data. Keep stream pending
+                    // until stream_read_data drains to Ok(None).
+                    let buf = ppi_adjust_buf(buf, ppi);
+                    let binary = matches!(
+                        ppi,
+                        PayloadProtocolIdentifier::Binary | PayloadProtocolIdentifier::BinaryEmpty
+                    );
+                    self.mark_pending(id);
+                    return PendingOutcome::Event(SctpEvent::Data {
+                        id,
+                        binary,
+                        data: buf,
+                    });
+                }
+
+                // It's Dcep, either a DcepOpen or DcepAck.
+                let entry = &mut self.entries[idx];
+                match entry.state {
+                    StreamEntryState::AwaitConfig => {
+                        let dcep: DcepOpen = match buf.as_slice().try_into() {
+                            Ok(v) => v,
+                            Err(e) => {
+                                warn!("Failed to read incoming DCEP {}: {:?}", id, e);
+                                entry.do_close = true;
+                                self.mark_pending(id);
+                                return PendingOutcome::Restart;
+                            }
+                        };
+
+                        if entry.config.is_none() {
+                            entry.config = Some((&dcep).into());
+                        } else {
+                            warn!("Received DcepOpen for configured stream: {}", id);
+                        }
+
+                        // Apply DcepOpen's reliability parameters to the sctp-proto stream.
+                        // Without this, the DCEP-receiving side of an in-band channel sends
+                        // with stream defaults: ordered and fully reliable.
+                        if !entry.configure_reliability(&mut stream) {
+                            self.mark_pending(id);
+                            return PendingOutcome::Restart;
+                        }
+
+                        let mut obuf = [0];
+                        DcepAck.marshal_to(&mut obuf);
+                        match stream.write_with_ppi(&obuf, PayloadProtocolIdentifier::Dcep) {
+                            Ok(l) => {
+                                assert!(obuf.len() == l);
+                                entry.set_state(StreamEntryState::Open);
+                                self.mark_buffered(id);
+                                self.mark_pending(id);
+                                PendingOutcome::Event(SctpEvent::Open {
+                                    id,
+                                    label: dcep.label,
+                                })
+                            }
+                            Err(e) => {
+                                warn!("Failed to write DCEP ack on stream {}: {:?}", id, e);
+                                entry.do_close = true;
+                                self.close_entry(idx, id)
+                            }
+                        }
+                    }
+                    StreamEntryState::AwaitDcepAck => {
+                        let res: Result<DcepAck, _> = buf.as_slice().try_into();
+
+                        if let Err(e) = res {
+                            warn!("Failed to read incoming DCEP ACK {}: {:?}", id, e);
+                            entry.do_close = true;
+                            self.mark_pending(id);
+                            return PendingOutcome::Restart;
+                        }
+
+                        entry.set_state(StreamEntryState::Open);
+                        let label = entry
+                            .config
+                            .as_ref()
+                            .expect("config when DcepAck")
+                            .label
+                            .clone();
+                        self.mark_pending(id);
+                        PendingOutcome::Event(SctpEvent::Open { id, label })
+                    }
+                    _ => {
+                        warn!(
+                            "Stream {} in wrong state when receiving DCEP: {:?}",
+                            id, entry.state
+                        );
+                        entry.do_close = true;
+                        self.mark_pending(id);
+                        PendingOutcome::Restart
+                    }
+                }
+            }
+            Ok(None) => PendingOutcome::Done,
+            Err(_) => {
+                self.entries[idx].do_close = true;
+                self.mark_pending(id);
+                PendingOutcome::Restart
+            }
+        }
+    }
+
+    fn poll_entry_open(&mut self, idx: usize, id: u16) -> PendingOutcome {
+        debug!("Open stream {}", id);
+        let assoc = self.assoc.as_mut().unwrap();
+        match assoc.open_stream(id, PayloadProtocolIdentifier::Unknown) {
+            Ok(mut s) => {
+                self.entries[idx].open_deadline = None;
+                self.cached_assoc_timeout.invalidate();
+
+                if !self.entries[idx].configure_reliability(&mut s) {
+                    return self.close_entry(idx, id);
+                }
+
+                let config = self.entries[idx]
+                    .config
+                    .as_ref()
+                    .expect("config if AwaitOpen");
+                let in_band = config.negotiated.is_none();
+
+                if in_band {
+                    let dcep: DcepOpen = config.into();
+                    let mut buf = vec![0; 1500];
+                    let n = dcep.marshal_to(&mut buf);
+                    buf.truncate(n);
+
+                    match s.write_with_ppi(&buf, PayloadProtocolIdentifier::Dcep) {
+                        Ok(l) => {
+                            assert!(n == l);
+                            self.entries[idx].set_state(StreamEntryState::AwaitDcepAck);
+                            self.clear_retry_open(id);
+                            self.mark_buffered(id);
+
+                            // Start over with polling, since we might have caused
+                            // some network traffic by writing the DcepOpen.
+                            return PendingOutcome::Restart;
+                        }
+                        Err(e) => {
+                            warn!("Failed to write DCEP open on stream {}: {:?}", id, e);
+                            self.entries[idx].do_close = true;
+                            return self.close_entry(idx, id);
+                        }
+                    }
+                }
+
+                // Continuing means we are opening the stream out-of-band.
+            }
+            Err(e @ (ProtoError::ErrStreamAlreadyExist | ProtoError::ErrStreamResetPending)) => {
+                let in_band = self.entries[idx]
+                    .config
+                    .as_ref()
+                    .expect("config if AwaitOpen")
+                    .negotiated
+                    .is_none();
+
+                // ErrStreamAlreadyExist has two causes:
+                // - the remote created it by sending on it first
+                // - a previous incarnation of the id is still registered,
+                //   reset handshake hasn't finished
+                let stale_incarnation = matches!(e, ProtoError::ErrStreamAlreadyExist)
+                    && assoc
+                        .stream(id)
+                        .map(|s| !s.is_readable() && !s.is_writable())
+                        .unwrap_or(false);
+
+                if in_band || stale_incarnation || matches!(e, ProtoError::ErrStreamResetPending) {
+                    let deadline = *self.entries[idx]
+                        .open_deadline
+                        .get_or_insert(self.last_now + STREAM_OPEN_TIMEOUT);
+
+                    if self.last_now < deadline {
+                        debug!("Stream {} open blocked ({:?}), will retry", id, e);
+                        self.enqueue_retry_open(id);
+                        return PendingOutcome::Done;
+                    }
+
+                    debug!("Opening stream {} failed after retries: {:?}", id, e);
+                    self.entries[idx].do_close = true;
+                    return self.close_entry(idx, id);
+                }
+
+                // Continuing means we are adopting the live out-of-band stream the
+                // remote created. It skipped the Ok branch above, so reliability
+                // params haven't been applied to it yet.
+                let mut stream = assoc.stream(id).expect("stream that exists");
+                if !self.entries[idx].configure_reliability(&mut stream) {
+                    return self.close_entry(idx, id);
+                }
+            }
+            Err(e) => {
+                warn!("Opening stream {} failed: {:?}", id, e);
+                self.entries[idx].do_close = true;
+                return self.close_entry(idx, id);
+            }
+        }
+
+        // Consider out-of-band stream open.
+        let config = self.entries[idx]
+            .config
+            .as_ref()
+            .expect("config if AwaitOpen");
+        let in_band = config.negotiated.is_none();
+        assert!(!in_band);
+
+        let label = config.label.clone();
+        self.entries[idx].set_state(StreamEntryState::Open);
+        self.clear_retry_open(id);
+        self.mark_pending(id);
+
+        PendingOutcome::Event(SctpEvent::Open { id, label })
+    }
+
+    fn close_entry(&mut self, idx: usize, id: u16) -> PendingOutcome {
+        self.entries[idx].set_state(StreamEntryState::Closed);
+        self.has_closed_entries = true;
+        self.clear_retry_open(id);
+        self.cached_assoc_timeout.invalidate();
+        let reset_pending = self.sctp_propagate_close(id);
+        PendingOutcome::Event(SctpEvent::Close { id, reset_pending })
+    }
+
+    fn mark_pending(&mut self, id: u16) {
+        if let Some(entry) = entry_by_id_mut(&mut self.entries, id) {
+            if !entry.in_pending {
+                entry.in_pending = true;
+                self.pending_entries.push_back(id);
+            }
+        }
+        self.needs_poll = true;
+    }
+
+    fn mark_buffered(&mut self, id: u16) {
+        if let Some(entry) = entry_by_id_mut(&mut self.entries, id) {
+            if !entry.has_buffered {
+                entry.has_buffered = true;
+                self.buffered_streams.push(id);
+            }
+        }
+    }
+
+    fn compact_closed_entries(&mut self) {
+        if !self.has_closed_entries {
+            return;
+        }
+        self.entries.retain(|e| e.state != StreamEntryState::Closed);
+        self.has_closed_entries = false;
+    }
+
+    fn enqueue_retry_open(&mut self, id: u16) {
+        if !self.retry_open_entries.contains(&id) {
+            self.retry_open_entries.push(id);
+        }
+        if self.next_retry_at.is_none() {
+            self.next_retry_at = Some(self.last_now + STREAM_OPEN_RETRY_INTERVAL);
+        }
+    }
+
+    fn clear_retry_open(&mut self, id: u16) {
+        if let Some(pos) = self.retry_open_entries.iter().position(|&x| x == id) {
+            self.retry_open_entries.swap_remove(pos);
+            if self.retry_open_entries.is_empty() {
+                self.next_retry_at = None;
+            }
+        }
+    }
+
+    fn requeue_retry_opens(&mut self) {
+        for i in 0..self.retry_open_entries.len() {
+            let id = self.retry_open_entries[i];
+            self.mark_pending(id);
+        }
+    }
+
+    fn poll_timeout_assoc(&mut self) -> Option<Instant> {
+        match self.cached_assoc_timeout {
+            CachedTimeout::Clean(t) => t,
+            CachedTimeout::Dirty => {
+                let t = self.assoc.as_mut().and_then(|a| a.poll_timeout());
+                self.cached_assoc_timeout = CachedTimeout::Clean(t);
+                t
+            }
+        }
+    }
+
+    pub fn poll_timeout(&mut self) -> Option<Instant> {
+        let assoc_timeout = self.poll_timeout_assoc();
+        let retry_timeout = self.next_retry_at;
 
         match (assoc_timeout, retry_timeout) {
             (Some(a), Some(r)) => Some(a.min(r)),
@@ -1176,14 +1329,17 @@ impl RtcSctp {
         trace!("Push back transmit: {}", data.len());
         assert!(self.pushed_back_transmit.is_none());
         self.pushed_back_transmit = Some(data);
+        self.needs_poll = true;
     }
 
     fn poll_transmit(&mut self) -> Option<Transmit> {
         if let Some(t) = self.endpoint.poll_transmit() {
+            self.cached_assoc_timeout.invalidate();
             return Some(t);
         }
 
         if let Some(t) = self.assoc.as_mut()?.poll_transmit(self.last_now) {
+            self.cached_assoc_timeout.invalidate();
             return Some(t);
         }
 
@@ -1218,6 +1374,12 @@ impl RtcSctp {
     pub(crate) fn remote_max_message_size(&self) -> u32 {
         self.remote_max_message_size
     }
+}
+
+enum PendingOutcome {
+    Done,
+    Restart,
+    Event(SctpEvent),
 }
 
 fn transmit_to_vec(t: Transmit) -> Option<VecDeque<Vec<u8>>> {
@@ -1266,6 +1428,8 @@ fn stream_entry<'a>(
                     do_close: false,
                     open_deadline: None,
                     buffered_threshold: BufferedThresholdConfig::Unconfigured,
+                    in_pending: false,
+                    has_buffered: false,
                 },
             );
             idx
@@ -1446,6 +1610,41 @@ mod tests {
         sctp.handle_timeout(deadline, &mut readiness.wake());
         assert!(readiness.wants_events());
         assert!(readiness.wants_timeout());
+        assert!(matches!(sctp.poll(), Some(SctpEvent::Transmit { .. })));
+        assert!(sctp.poll_timeout().unwrap() > deadline);
+    }
+
+    #[test]
+    fn readiness_sctp_timeout_before_deadline_does_not_wake_and_preserves_other_wakes() {
+        let now = Instant::now();
+        let mut sctp = new_sctp(DATAGRAM_MTU_TARGET, LOCAL_MAX_MESSAGE_SIZE);
+        sctp.init(true, now, None, None).unwrap();
+        while sctp.poll().is_some() {}
+        assert!(!sctp.needs_poll);
+
+        let deadline = sctp.poll_timeout().unwrap();
+        let earlier = deadline - Duration::from_millis(10);
+
+        // Before deadline: drained readiness stays idle and poll_timeout is unchanged.
+        let mut idle = Readiness::idle();
+        sctp.handle_timeout(earlier, &mut idle.wake());
+        assert!(!idle.wants_events());
+        assert!(!idle.wants_timeout());
+        assert!(!sctp.needs_poll);
+        assert_eq!(sctp.poll_timeout(), Some(deadline));
+
+        // Before deadline with readiness already armed by another subsystem: preserved.
+        let mut armed = Readiness::armed();
+        sctp.handle_timeout(earlier, &mut armed.wake());
+        assert!(armed.wants_events());
+        assert!(armed.wants_timeout());
+
+        // Reaching deadline wakes both signals and emits the retransmit.
+        let mut at_due = Readiness::idle();
+        sctp.handle_timeout(deadline, &mut at_due.wake());
+        assert!(at_due.wants_events());
+        assert!(at_due.wants_timeout());
+        assert!(sctp.needs_poll);
         assert!(matches!(sctp.poll(), Some(SctpEvent::Transmit { .. })));
         assert!(sctp.poll_timeout().unwrap() > deadline);
     }
@@ -1664,6 +1863,8 @@ mod tests {
                 do_close: false,
                 open_deadline: None,
                 buffered_threshold: BufferedThresholdConfig::Unconfigured,
+                in_pending: false,
+                has_buffered: false,
             },
         );
 
@@ -1731,8 +1932,11 @@ mod tests {
                 do_close: false,
                 open_deadline: None,
                 buffered_threshold: BufferedThresholdConfig::Unconfigured,
+                in_pending: false,
+                has_buffered: false,
             },
         );
+        client.mark_pending(stream_id);
 
         // The first poll retries instead of failing (arms the deadline).
         let event = client.do_poll();
@@ -1783,8 +1987,11 @@ mod tests {
                 do_close: false,
                 open_deadline: None,
                 buffered_threshold: BufferedThresholdConfig::Unconfigured,
+                in_pending: false,
+                has_buffered: false,
             },
         );
+        client.mark_pending(stream_id);
 
         for _ in 0..10 {
             match client.do_poll() {
