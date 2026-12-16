@@ -695,6 +695,10 @@ use streams::RtpPacket;
 use streams::StreamPaused;
 use util::InstantExt;
 
+mod scheduler;
+pub(crate) use scheduler::Timer;
+use scheduler::{Scheduler, TimerScope};
+
 // Identity `drv::ToStatic` (`Static = Self`) for the `Copy` identity types.
 // Used instead of `#[derive(drv::Input)]` because the derive's generated
 // shadow type isn't `Eq`/`Hash`/`Borrow<Self>`, so it can't be a `HashMap`
@@ -853,7 +857,7 @@ use media::{MediaAdded, MediaChanged, MediaData};
 pub mod change;
 
 mod util;
-use util::{Soonest, not_happening};
+use util::not_happening;
 
 mod poll;
 use crate::poll::Readiness;
@@ -863,8 +867,8 @@ use session::Session;
 
 pub mod stats;
 
-use stats::{CandidatePairStats, CandidateStats, MediaEgressStats, MediaIngressStats};
-use stats::{PeerStats, Stats, StatsEvent, StatsSnapshot};
+use stats::{MediaEgressStats, MediaIngressStats};
+use stats::{PeerStats, Stats, StatsEvent};
 
 mod streams;
 
@@ -938,6 +942,7 @@ pub struct Rtc {
     change_counter: usize,
     sdp_warned_app_reenable: bool,
     last_timeout_reason: Reason,
+    scheduler: Scheduler,
     crypto_provider: Arc<crate::crypto::CryptoProvider>,
     fingerprint_verification: bool,
     close_dtls_started: bool,
@@ -1331,6 +1336,7 @@ impl Rtc {
             change_counter: 0,
             sdp_warned_app_reenable: false,
             last_timeout_reason: Reason::NotHappening,
+            scheduler: Scheduler::new(),
             crypto_provider,
             fingerprint_verification: config.fingerprint_verification,
             close_dtls_started: false,
@@ -1441,6 +1447,7 @@ impl Rtc {
         // ICE is an external crate and can't take a `Wake`; adding a candidate
         // can start connectivity checks (transmits) and arm timers.
         self.wake_all();
+        self.scheduler.invalidate(TimerScope::Ice);
         self.ice.add_local_candidate(c)
     }
 
@@ -1467,6 +1474,7 @@ impl Rtc {
     pub fn add_remote_candidate(&mut self, c: Candidate) {
         // ICE is an external crate and can't take a `Wake`; see above.
         self.wake_all();
+        self.scheduler.invalidate(TimerScope::Ice);
         self.ice.add_remote_candidate(c);
     }
 
@@ -1499,6 +1507,7 @@ impl Rtc {
     /// rtc.sdp_api().accept_answer(pending, answer).unwrap();
     /// ```
     pub fn sdp_api(&mut self) -> SdpApi {
+        self.scheduler.invalidate(TimerScope::All);
         SdpApi::new(self)
     }
 
@@ -1549,14 +1558,17 @@ impl Rtc {
 
         // Disjoint borrows let the writer arm readiness within each mutation.
         let Rtc {
-            session, readiness, ..
+            session,
+            readiness,
+            scheduler,
+            ..
         } = self;
 
         // This does not catch potential RIDs required to send simulcast, but
         // it's a good start. An error might arise later on RID mismatch.
         session.media_by_mid(mid)?;
 
-        Some(Writer::new(session, readiness, mid))
+        Some(Writer::new(session, readiness, scheduler, mid))
     }
 
     /// Currently configured media.
@@ -1575,6 +1587,7 @@ impl Rtc {
         self.dtls.set_active(active);
 
         self.dtls.start(self.last_now)?;
+        self.scheduler.invalidate(TimerScope::Dtls);
 
         Ok(())
     }
@@ -1608,6 +1621,8 @@ impl Rtc {
             sctp_init_data,
             remote_max_message_size,
         )?;
+        self.scheduler.invalidate(TimerScope::Sctp);
+        self.scheduler.invalidate(TimerScope::Channel);
         Ok(())
     }
 
@@ -1688,6 +1703,7 @@ impl Rtc {
         }
 
         while let Some(e) = self.ice.poll_event() {
+            self.scheduler.invalidate(TimerScope::Ice);
             match e {
                 IceAgentEvent::IceRestart(_) => {
                     //
@@ -1732,6 +1748,7 @@ impl Rtc {
         if let Some(timeout) = self.next_dtls_timeout {
             if timeout <= self.last_now {
                 self.next_dtls_timeout = None;
+                self.scheduler.invalidate(TimerScope::Dtls);
 
                 if let Err(error) = self.dtls.handle_timeout(self.last_now) {
                     // A failed timer transition leaves DTLS unrecoverable. Close the
@@ -1801,9 +1818,11 @@ impl Rtc {
                 }
                 DtlsOutput::ApplicationData(data) => {
                     self.sctp.handle_input(self.last_now, data);
+                    self.scheduler.invalidate(TimerScope::Sctp);
                 }
                 DtlsOutput::Timeout(t) => {
                     self.next_dtls_timeout = Some(t);
+                    self.scheduler.invalidate(TimerScope::Dtls);
                     break;
                 }
                 DtlsOutput::CloseNotify => {
@@ -1823,6 +1842,7 @@ impl Rtc {
         }
 
         while let Some(e) = self.sctp.poll() {
+            self.scheduler.invalidate(TimerScope::Sctp);
             match e {
                 SctpEvent::Transmit { mut packets } => {
                     if let Some(v) = packets.front() {
@@ -1858,6 +1878,7 @@ impl Rtc {
                 }
                 SctpEvent::Open { id, label } => {
                     self.chan.ensure_channel_id_for(id);
+                    self.scheduler.invalidate(TimerScope::Channel);
                     let id = self.chan.channel_id_by_stream_id(id).unwrap();
                     return Ok(Some(Output::Event(Event::ChannelOpen(id, label))));
                 }
@@ -1872,15 +1893,18 @@ impl Rtc {
                     // When a reset is outstanding, remove_channel holds the stream id
                     // back from reallocation until the handshake completes.
                     self.chan.remove_channel(channel_id, reset_pending);
+                    self.scheduler.invalidate(TimerScope::Channel);
                     return Ok(Some(Output::Event(Event::ChannelClose(channel_id))));
                 }
                 SctpEvent::StreamResetComplete { id } => {
                     // The reset handshake completed, the stream id can be used again.
                     self.chan.stream_reset_complete(id);
+                    self.scheduler.invalidate(TimerScope::Channel);
                     continue;
                 }
                 SctpEvent::AssociationLost => {
                     self.chan.association_lost();
+                    self.scheduler.invalidate(TimerScope::Channel);
                     self.start_close()?;
                     return Ok(Some(Output::Event(Event::Closed)));
                 }
@@ -1920,14 +1944,22 @@ impl Rtc {
         }
 
         if let Some(v) = self.ice.poll_transmit() {
+            self.scheduler.invalidate(TimerScope::Ice);
             return Ok(Some(Output::Transmit(v)));
         }
 
         if let Some(send) = &self.send_addr {
             // These can only be sent after we got an ICE connection.
+            let now = self.last_now;
+            let Rtc {
+                dtls,
+                session,
+                scheduler,
+                ..
+            } = self;
             let datagram = None
-                .or_else(|| self.dtls.poll_packet())
-                .or_else(|| self.session.poll_datagram(self.last_now));
+                .or_else(|| dtls.poll_packet())
+                .or_else(|| session.poll_datagram_scheduled(now, scheduler));
 
             if let Some(contents) = datagram {
                 let t = net::Transmit {
@@ -1951,18 +1983,16 @@ impl Rtc {
     // Called only after the output pipeline has drained.
     fn poll_timeout(&mut self) -> Instant {
         if self.readiness.wants_timeout() {
-            let stats_timeout = self.stats.as_mut().and_then(|s| s.poll_timeout());
-            let time_and_reason = (None, Reason::NotHappening)
-                .soonest((self.next_dtls_timeout, Reason::DTLS))
-                .soonest((self.ice.poll_timeout(), Reason::Ice))
-                .soonest(self.session.poll_timeout())
-                .soonest((self.sctp.poll_timeout(), Reason::Sctp))
-                .soonest((self.chan.poll_timeout(&self.sctp), Reason::Channel))
-                .soonest((stats_timeout, Reason::Stats));
+            Scheduler::poll_timeout(self);
 
-            let time = time_and_reason.0.unwrap_or_else(not_happening);
+            let scheduled = self.scheduler.next();
+            let (time, reason) = match scheduled {
+                Some((at, timer)) => (at, self.scheduler.reason(timer)),
+                None => (not_happening(), Reason::NotHappening),
+            };
+
             self.cached_timeout = time.max(self.last_now);
-            self.last_timeout_reason = time_and_reason.1;
+            self.last_timeout_reason = reason;
             self.readiness.clear_timeout();
         }
 
@@ -2114,6 +2144,7 @@ impl Rtc {
             self.session.close_rtp();
             self.sctp.close()?;
             self.state = RtcState::Closing;
+            self.scheduler.invalidate(TimerScope::All);
         }
 
         self.start_dtls_close()
@@ -2123,6 +2154,7 @@ impl Rtc {
         if !self.close_dtls_started {
             self.dtls.close()?;
             self.close_dtls_started = true;
+            self.scheduler.invalidate(TimerScope::Dtls);
         }
 
         Ok(())
@@ -2155,59 +2187,7 @@ impl Rtc {
 
         self.last_now = now;
 
-        // Disjoint borrows so each subsystem gets its own armed `Wake` and
-        // makes its own re-poll decision; the guards fold into `readiness`
-        // independently as each statement ends.
-        let Rtc {
-            ice,
-            sctp,
-            chan,
-            session,
-            stats,
-            send_addr,
-            peer_bytes_rx,
-            peer_bytes_tx,
-            readiness,
-            ..
-        } = self;
-
-        // ICE is an external crate and can't be handed a `Wake`. Driving it can
-        // transmit and re-arm timers, so arm both on its behalf at the boundary.
-        ice.handle_timeout(now);
-        drop(readiness.wake());
-
-        sctp.handle_timeout(now, &mut readiness.wake());
-        chan.handle_timeout(now, sctp, &mut readiness.wake());
-        session.handle_timeout(now, &mut readiness.wake())?;
-
-        if let Some(stats) = stats {
-            if stats.wants_timeout(now) {
-                let mut snapshot = StatsSnapshot::new(now);
-                snapshot.peer_rx = *peer_bytes_rx;
-                snapshot.peer_tx = *peer_bytes_tx;
-                let current_round_trip_time = ice.nominated_pair_rtt();
-                let total_round_trip_time = ice.nominated_pair_total_rtt().unwrap_or_default();
-                let responses_received = ice.nominated_pair_responses_received().unwrap_or(0);
-                snapshot.selected_candidate_pair = send_addr.as_ref().map(|s| CandidatePairStats {
-                    protocol: s.proto,
-                    local: CandidateStats { addr: s.source },
-                    remote: CandidateStats {
-                        addr: s.destination,
-                    },
-                    current_round_trip_time,
-                    total_round_trip_time,
-                    responses_received,
-                });
-                session.visit_stats(now, &mut snapshot);
-
-                // A stats snapshot surfaces as an event and re-arms the stats
-                // timer.
-                drop(readiness.wake());
-                stats.do_handle_timeout(&mut snapshot);
-            }
-        }
-
-        Ok(())
+        Scheduler::handle_timeout(self)
     }
 
     fn do_handle_receive(&mut self, recv_time: Instant, r: net::Receive) -> Result<(), RtcError> {
@@ -2230,6 +2210,7 @@ impl Rtc {
             state,
             last_now,
             readiness,
+            scheduler,
             ..
         } = self;
 
@@ -2243,18 +2224,30 @@ impl Rtc {
                 };
                 // ICE is an external crate; arm both on its behalf.
                 ice.handle_packet(recv_time, packet);
+                scheduler.invalidate(TimerScope::IceNow);
                 drop(readiness.wake());
             }
             Dtls(dtls_packet) => {
                 // A failed receive can still change DTLS state and timers.
                 let _wake = readiness.wake();
+                scheduler.invalidate(TimerScope::Dtls);
                 if *state == RtcState::Alive {
                     dtls.maybe_start(false, recv_time.max(*last_now))?;
                 }
                 dtls.handle_receive(dtls_packet)?;
             }
-            Rtp(rtp) => session.handle_rtp_receive(recv_time, rtp, &mut readiness.wake()),
-            Rtcp(rtcp) => session.handle_rtcp_receive(recv_time, rtcp, &mut readiness.wake()),
+            Rtp(rtp) => session.handle_rtp_receive_scheduled(
+                recv_time,
+                rtp,
+                &mut readiness.wake(),
+                scheduler,
+            ),
+            Rtcp(rtcp) => session.handle_rtcp_receive_scheduled(
+                recv_time,
+                rtcp,
+                &mut readiness.wake(),
+                scheduler,
+            ),
         }
 
         Ok(())

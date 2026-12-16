@@ -38,10 +38,13 @@ use crate::rtp_::{Dlrr, DlrrItem, ExtendedReport, ReportBlock};
 use crate::rtp_::{RtpHeader, SessionId, TwccPacketId};
 use crate::rtp_::{SrtpContext, Ssrc};
 use crate::rtp_::{TwccRecvRegister, TwccSendRegister};
+use crate::scheduler::{Scheduler, TimerScope};
 use crate::stats::StatsSnapshot;
 use crate::streams::{RtpPacket, StreamTimeoutConfig, Streams};
-use crate::util::{Soonest, SystemTimeExt, already_happened, not_happening};
-use crate::{Reason, net};
+#[cfg(test)]
+use crate::util::Soonest;
+use crate::util::{SystemTimeExt, already_happened, not_happening};
+use crate::{Reason, Timer, net};
 use crate::{RtcConfig, RtcError};
 
 /// Minimum interval between NACK polls. Per-packet retries also wait for RTT.
@@ -290,6 +293,258 @@ impl Session {
         self.srtp_tx = Some(SrtpContext::new(crypto, srtp_profile, &mat, left));
     }
 
+    pub(crate) fn handle_timer(
+        &mut self,
+        now: Instant,
+        timer: Timer,
+        s: &mut Scheduler,
+    ) -> Result<(), RtcError> {
+        if self.rtp_closing {
+            return Ok(());
+        }
+
+        match timer {
+            Timer::Feedback => {}
+            Timer::Packetize(mid) => {
+                if !self.rtp_mode {
+                    let mtu = self.mtu();
+                    if let Some(m) = self.medias.iter_mut().find(|m| m.mid() == mid) {
+                        m.do_payload(
+                            now,
+                            &mut self.streams,
+                            &self.codec_config,
+                            self.vp9_packetizer_mode,
+                            mtu,
+                            self.codec_config.red_distances(),
+                        )?;
+                    }
+                    for (&ssrc, stream) in self.streams.streams_tx_iter() {
+                        if stream.mid() == mid {
+                            s.invalidate(TimerScope::StreamTx(ssrc));
+                        }
+                    }
+                }
+            }
+            Timer::ReceiveReorder(_) => {}
+            Timer::ReceiverReport(ssrc) => {
+                let sender_ssrc = self.streams.first_ssrc_local();
+                let intervals = self.intervals;
+                self.streams.handle_receiver_report(
+                    now,
+                    ssrc,
+                    sender_ssrc,
+                    intervals,
+                    &mut self.feedback_tx,
+                    s,
+                );
+            }
+            Timer::SenderReport(ssrc) => {
+                let intervals = self.intervals;
+                let emitted = self.streams.handle_sender_report(
+                    now,
+                    ssrc,
+                    intervals,
+                    &mut self.feedback_tx,
+                    s,
+                );
+                if emitted && !self.pending_rrtrs.is_empty() {
+                    let sender_ssrc = self.streams.first_ssrc_local();
+                    let n = self.pending_rrtrs.len().min(MAX_DLRR_PER_REPORT);
+                    let items: Vec<DlrrItem> = self
+                        .pending_rrtrs
+                        .drain(..n)
+                        .map(|(ssrc, rrtr)| {
+                            let delay = now.saturating_duration_since(rrtr.received_at);
+                            let last_rr_delay = ((delay.as_micros() * 65_536) / 1_000_000) as u32;
+                            DlrrItem {
+                                ssrc,
+                                last_rr_time: rrtr.lrr,
+                                last_rr_delay,
+                            }
+                        })
+                        .collect();
+                    self.feedback_tx
+                        .push_back(Rtcp::ExtendedReport(ExtendedReport {
+                            ssrc: sender_ssrc,
+                            blocks: vec![ReportBlock::Dlrr(Dlrr { items })],
+                        }));
+                }
+            }
+            Timer::KeyframeRequest(ssrc) => {
+                let sender_ssrc = self.streams.first_ssrc_local();
+                self.streams
+                    .handle_keyframe_request(ssrc, sender_ssrc, &mut self.feedback_tx);
+            }
+            Timer::RembRequest(ssrc) => {
+                let sender_ssrc = self.streams.first_ssrc_local();
+                self.streams
+                    .handle_remb_request(ssrc, sender_ssrc, &mut self.feedback_tx);
+            }
+            Timer::Nack => {
+                if now >= self.nack_at().unwrap_or(not_happening()) {
+                    let sender_ssrc = self.streams.first_ssrc_local();
+                    self.streams
+                        .handle_nack(now, sender_ssrc, &mut self.feedback_tx);
+                    self.last_nack = now;
+                    if !self.rtp_mode {
+                        for m in &self.medias {
+                            s.invalidate(TimerScope::Media(m.mid()));
+                        }
+                    }
+                }
+            }
+            Timer::Twcc => {
+                if self.twcc_at().is_some_and(|at| now >= at) {
+                    let sender_ssrc = self.streams.first_ssrc_local();
+                    self.create_twcc_feedback(sender_ssrc, now);
+                }
+            }
+            Timer::PauseCheck(ssrc) => {
+                self.streams.handle_pause(now, ssrc);
+                s.invalidate(TimerScope::Session);
+            }
+            Timer::SendStream(ssrc) => {
+                self.streams
+                    .handle_send_stream(now, ssrc, &self.medias, &self.codec_config);
+            }
+            Timer::RxLookupCleanup => self.streams.handle_rx_lookup_cleanup(now),
+            _ => unreachable!("non-session timer: {timer:?}"),
+        }
+
+        Ok(())
+    }
+
+    pub(crate) fn handle_pacer_and_bwe_timeout(
+        &mut self,
+        now: Instant,
+        wake: &mut Wake,
+        s: &mut Scheduler,
+    ) {
+        if self.rtp_closing {
+            wake.no_events();
+            wake.no_timeout();
+            return;
+        }
+        let probe_media = self.handle_timeout_bwe(now);
+        self.update_queue_state(now, probe_media);
+        s.invalidate(TimerScope::Pacer);
+        s.invalidate(TimerScope::Bwe);
+    }
+
+    pub(crate) fn poll_timeout_scope(&self, s: &mut Scheduler) {
+        if self.rtp_closing {
+            s.arm_opt(
+                Timer::Feedback,
+                (!self.feedback_tx.is_empty()).then_some(already_happened()),
+            );
+            s.disarm(Timer::Nack);
+            s.disarm(Timer::Twcc);
+            return;
+        }
+        s.disarm(Timer::Feedback);
+        s.arm_opt(Timer::Nack, self.nack_at());
+        s.arm_opt(Timer::Twcc, self.twcc_at());
+    }
+
+    pub(crate) fn poll_pacer_timeout(&self, s: &mut Scheduler) {
+        if self.rtp_closing {
+            s.disarm(Timer::Pacer);
+            return;
+        }
+        let (at, reason) = self.pacer.poll_timeout();
+        let pacer_reason = match reason {
+            Reason::Pacer(r) => r,
+            _ => crate::pacer::PacerReason::Handle,
+        };
+        s.arm_pacer(at, pacer_reason);
+    }
+
+    pub(crate) fn poll_bwe_timeout(&self, s: &mut Scheduler) {
+        if self.rtp_closing {
+            s.disarm(Timer::BweDelayControl);
+            s.disarm(Timer::BweProbeControl);
+            s.disarm(Timer::BweProbeEstimator);
+            return;
+        }
+        if let Some(bwe) = &self.bwe {
+            bwe.poll_timeout_into(s);
+        } else {
+            s.disarm(Timer::BweDelayControl);
+            s.disarm(Timer::BweProbeControl);
+            s.disarm(Timer::BweProbeEstimator);
+        }
+    }
+
+    pub(crate) fn poll_streams_timeout(&self, s: &mut Scheduler) {
+        if self.rtp_closing {
+            s.disarm(Timer::RxLookupCleanup);
+            return;
+        }
+        self.streams.poll_streams_timeout(s);
+    }
+
+    pub(crate) fn poll_stream_tx_timeout(&self, ssrc: Ssrc, s: &mut Scheduler) {
+        if self.rtp_closing {
+            s.disarm(Timer::SenderReport(ssrc));
+            s.disarm(Timer::SendStream(ssrc));
+            return;
+        }
+        self.streams.poll_stream_tx_timeout(ssrc, self.intervals, s);
+    }
+
+    pub(crate) fn poll_stream_rx_timeout(&self, ssrc: Ssrc, s: &mut Scheduler) {
+        if self.rtp_closing {
+            s.disarm(Timer::ReceiverReport(ssrc));
+            s.disarm(Timer::PauseCheck(ssrc));
+            s.disarm(Timer::KeyframeRequest(ssrc));
+            s.disarm(Timer::RembRequest(ssrc));
+            return;
+        }
+        self.streams.poll_stream_rx_timeout(ssrc, self.intervals, s);
+    }
+
+    pub(crate) fn poll_media_timeout(&mut self, mid: Mid, s: &mut Scheduler) {
+        if self.rtp_closing || self.rtp_mode {
+            s.disarm(Timer::Packetize(mid));
+            s.disarm(Timer::ReceiveReorder(mid));
+            return;
+        }
+        self.update_receive_recovery();
+        if let Some(media) = self.medias.iter_mut().find(|m| m.mid() == mid) {
+            s.arm_opt(Timer::Packetize(mid), media.poll_timeout());
+            s.arm_opt(
+                Timer::ReceiveReorder(mid),
+                media.poll_receive_timeout(self.reordering_timeout_audio),
+            );
+        } else {
+            s.disarm(Timer::Packetize(mid));
+            s.disarm(Timer::ReceiveReorder(mid));
+        }
+    }
+
+    pub(crate) fn poll_timeout_all(&mut self, s: &mut Scheduler) {
+        self.poll_timeout_scope(s);
+        self.poll_pacer_timeout(s);
+        self.poll_bwe_timeout(s);
+        if self.rtp_closing {
+            return;
+        }
+        self.streams.poll_timeout_all(self.intervals, s);
+        if !self.rtp_mode {
+            self.update_receive_recovery();
+            let timeout = self.reordering_timeout_audio;
+            for media in &mut self.medias {
+                let mid = media.mid();
+                s.arm_opt(Timer::Packetize(mid), media.poll_timeout());
+                s.arm_opt(
+                    Timer::ReceiveReorder(mid),
+                    media.poll_receive_timeout(timeout),
+                );
+            }
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn handle_timeout(&mut self, now: Instant, wake: &mut Wake) -> Result<(), RtcError> {
         if self.rtp_closing {
             // Closing only drains previously queued BYEs; this timeout changes nothing.
@@ -508,6 +763,64 @@ impl Session {
             .push_back(Rtcp::AppSpecificFeedback(feedback));
     }
 
+    pub(crate) fn handle_rtp_receive_scheduled(
+        &mut self,
+        now: Instant,
+        message: &[u8],
+        wake: &mut Wake,
+        s: &mut Scheduler,
+    ) {
+        let Some(header) = RtpHeader::parse(message, &self.exts) else {
+            wake.no_events();
+            wake.no_timeout();
+            trace!("Failed to parse RTP header");
+            return;
+        };
+        let mapped = self.mid_and_ssrc_for_header(now, &header);
+        if let Some((mid, ssrc)) = mapped {
+            s.invalidate(TimerScope::StreamRx(ssrc));
+            s.invalidate(TimerScope::Streams);
+            s.invalidate(TimerScope::Session);
+            if !self.rtp_mode {
+                s.invalidate(TimerScope::Media(mid));
+            }
+        }
+        self.handle_rtp(now, header, message);
+    }
+
+    pub(crate) fn handle_rtcp_receive_scheduled(
+        &mut self,
+        now: Instant,
+        message: &[u8],
+        wake: &mut Wake,
+        s: &mut Scheduler,
+    ) {
+        let before_events = self.feedback_rx.len();
+        let _ = before_events;
+        if self.handle_rtcp(now, message, wake).is_none() {
+            wake.no_events();
+            wake.no_timeout();
+            return;
+        }
+        // RTCP reports can affect TX (NACK/SrReq), RX (SR/DLRR), BWE, and Pacer.
+        s.invalidate(TimerScope::All);
+    }
+
+    pub(crate) fn poll_datagram_scheduled(
+        &mut self,
+        now: Instant,
+        s: &mut Scheduler,
+    ) -> Option<net::DatagramSend> {
+        let out = self.poll_datagram(now)?;
+        s.invalidate(TimerScope::Pacer);
+        s.invalidate(TimerScope::Bwe);
+        if self.rtp_closing {
+            s.invalidate(TimerScope::Session);
+        }
+        Some(out)
+    }
+
+    #[allow(dead_code)]
     pub fn handle_rtp_receive(&mut self, now: Instant, message: &[u8], wake: &mut Wake) {
         let Some(header) = RtpHeader::parse(message, &self.exts) else {
             // Parsing has not touched stream state. Later rejection paths can have.
@@ -520,6 +833,7 @@ impl Session {
         self.handle_rtp(now, header, message);
     }
 
+    #[cfg(test)]
     pub fn handle_rtcp_receive(&mut self, now: Instant, message: &[u8], wake: &mut Wake) {
         // According to spec, the outer enclosing SRTCP packet should always be a SR or RR,
         // even if it's irrelevant and empty.
@@ -1338,13 +1652,14 @@ impl Session {
         Some(protected.into())
     }
 
+    #[cfg(test)]
     pub fn poll_timeout(&mut self) -> (Option<Instant>, Reason) {
         if self.rtp_closing {
-            return if self.feedback_tx.is_empty() {
-                (None, Reason::NotHappening)
+            if self.feedback_tx.is_empty() {
+                return (None, Reason::NotHappening);
             } else {
-                (Some(already_happened()), Reason::Feedback)
-            };
+                return (Some(already_happened()), Reason::Feedback);
+            }
         }
 
         self.update_receive_recovery();
@@ -1391,10 +1706,12 @@ impl Session {
         self.medias.iter().any(|m| m.mid() == mid) || self.app.is_some_and(|app| app.mid == mid)
     }
 
+    #[cfg(test)]
     fn regular_feedback_at(&self) -> Option<Instant> {
         self.streams.regular_feedback_at(self.intervals)
     }
 
+    #[cfg(test)]
     fn paused_at(&self) -> Option<Instant> {
         self.streams.paused_at()
     }

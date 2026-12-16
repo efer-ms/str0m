@@ -1292,6 +1292,23 @@ impl StreamTx {
         self.padding += padding;
     }
 
+    pub(crate) fn poll_timeout(
+        &self,
+        ssrc: Ssrc,
+        intervals: RtcpReportIntervals,
+        s: &mut crate::scheduler::Scheduler,
+    ) {
+        let sr_at = self.sender_report_at(intervals);
+        if sr_at < crate::util::not_happening() {
+            s.arm(crate::Timer::SenderReport(ssrc), sr_at);
+        } else {
+            s.disarm(crate::Timer::SenderReport(ssrc));
+        }
+        let send_at =
+            (self.kind.is_none() || self.need_timeout()).then_some(crate::util::already_happened());
+        s.arm_opt(crate::Timer::SendStream(ssrc), send_at);
+    }
+
     pub(crate) fn need_timeout(&self) -> bool {
         self.send_queue.need_timeout()
     }

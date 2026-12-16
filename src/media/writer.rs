@@ -9,6 +9,7 @@ use crate::rtp::dependency_descriptor::FrameDescriptor;
 use crate::rtp_::MidRid;
 use crate::rtp_::VideoOrientation;
 use crate::rtp_::{AbsCaptureTime, VideoColorSpace};
+use crate::scheduler::{Scheduler, TimerScope};
 use crate::session::Session;
 use crate::streams::Streams;
 
@@ -25,6 +26,7 @@ use super::{ExtensionValues, KeyframeRequestKind, Media, MediaTime, Mid, Pt, Rid
 pub struct Writer<'a> {
     session: &'a mut Session,
     readiness: &'a mut Readiness,
+    scheduler: &'a mut Scheduler,
     mid: Mid,
     rid: Option<Rid>,
     start_of_talkspurt: Option<bool>,
@@ -39,10 +41,16 @@ impl<'a> Writer<'a> {
     ///
     /// Mutations arm readiness within the method so read-only access leaves it
     /// intact and no persistent drop guard extends the caller's borrow.
-    pub(crate) fn new(session: &'a mut Session, readiness: &'a mut Readiness, mid: Mid) -> Self {
+    pub(crate) fn new(
+        session: &'a mut Session,
+        readiness: &'a mut Readiness,
+        scheduler: &'a mut Scheduler,
+        mid: Mid,
+    ) -> Self {
         Writer {
             session,
             readiness,
+            scheduler,
             mid,
             rid: None,
             start_of_talkspurt: None,
@@ -250,6 +258,7 @@ impl<'a> Writer<'a> {
         }
 
         let Some(event) = self.tele_event else {
+            self.scheduler.invalidate(TimerScope::Media(self.mid));
             return Ok(());
         };
 
@@ -274,6 +283,7 @@ impl<'a> Writer<'a> {
         );
 
         media.queue_telephone_packets(packets, wallclock + event.duration)?;
+        self.scheduler.invalidate(TimerScope::Media(self.mid));
 
         Ok(())
     }
@@ -334,8 +344,9 @@ impl<'a> Writer<'a> {
             .streams
             .stream_rx_by_midrid(midrid)
             .ok_or(RtcError::NoReceiverSource(rid))?;
-
+        let ssrc = stream.ssrc();
         stream.request_keyframe(kind);
+        self.scheduler.invalidate(TimerScope::StreamRx(ssrc));
 
         Ok(())
     }

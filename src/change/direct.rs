@@ -11,6 +11,7 @@ use crate::media::{Media, MediaKind};
 use crate::poll::RtcMut;
 use crate::rtp_::MidRid;
 use crate::rtp_::{Mid, Rid, Ssrc};
+use crate::scheduler::TimerScope;
 use crate::sctp::{ChannelConfig, SctpInitData};
 use crate::streams::{DEFAULT_RTX_CACHE_DURATION, DEFAULT_RTX_RATIO_CAP, StreamRx, StreamTx};
 
@@ -177,6 +178,7 @@ impl<'a> DirectApi<'a> {
     pub fn create_data_channel(&mut self, config: ChannelConfig) -> ChannelId {
         let id = self.rtc.chan.new_channel(&config);
         self.rtc.chan.confirm(id, config);
+        self.rtc.scheduler.invalidate(TimerScope::Channel);
         id
     }
 
@@ -185,16 +187,20 @@ impl<'a> DirectApi<'a> {
         // One arming deref, then split-borrow the real `&mut Rtc`.
         let rtc = &mut *self.rtc;
         rtc.chan.close_channel(channel_id, &mut rtc.sctp);
+        rtc.scheduler.invalidate(TimerScope::Sctp);
+        rtc.scheduler.invalidate(TimerScope::Channel);
     }
 
     /// Set whether to enable ice-lite.
     pub fn set_ice_lite(&mut self, ice_lite: bool) {
         self.rtc.ice.set_ice_lite(ice_lite);
+        self.rtc.scheduler.invalidate(TimerScope::Ice);
     }
 
     /// Enable twcc feedback.
     pub fn enable_twcc_feedback(&mut self) {
-        self.rtc.session.enable_twcc_feedback()
+        self.rtc.session.enable_twcc_feedback();
+        self.rtc.scheduler.invalidate(TimerScope::Session);
     }
 
     /// Generate a ssrc that is not already used in session
@@ -235,6 +241,8 @@ impl<'a> DirectApi<'a> {
         let m = Media::from_direct_api(mid, next_index, kind, exts);
 
         self.rtc.session.medias.push(m);
+        self.rtc.scheduler.invalidate(TimerScope::Media(mid));
+        self.rtc.scheduler.invalidate(TimerScope::Bwe);
         self.rtc.session.medias.last_mut().unwrap()
     }
 
@@ -243,6 +251,7 @@ impl<'a> DirectApi<'a> {
     /// Removes media and all streams belong to a media identified by a `mid`.
     pub fn remove_media(&mut self, mid: Mid) {
         self.rtc.session.remove_media(mid);
+        self.rtc.scheduler.invalidate(TimerScope::All);
     }
 
     /// Turn RFC 2198 RED wrapping on or off on the send side at runtime.
@@ -273,6 +282,8 @@ impl<'a> DirectApi<'a> {
 
         let midrid = MidRid(mid, rid);
 
+        self.rtc.scheduler.invalidate(TimerScope::StreamRx(ssrc));
+        self.rtc.scheduler.invalidate(TimerScope::Session);
         self.rtc
             .session
             .streams
@@ -283,6 +294,8 @@ impl<'a> DirectApi<'a> {
     ///
     /// Returns true if stream existed and was removed.
     pub fn remove_stream_rx(&mut self, ssrc: Ssrc) -> bool {
+        self.rtc.scheduler.invalidate(TimerScope::StreamRx(ssrc));
+        self.rtc.scheduler.invalidate(TimerScope::Session);
         self.rtc.session.streams.remove_stream_rx(ssrc)
     }
 
@@ -292,13 +305,20 @@ impl<'a> DirectApi<'a> {
     ///
     /// The stream must first be declared using [`DirectApi::expect_stream_rx`].
     pub fn stream_rx(&mut self, ssrc: &Ssrc) -> Option<&mut StreamRx> {
+        self.rtc.scheduler.invalidate(TimerScope::StreamRx(*ssrc));
+        self.rtc.scheduler.invalidate(TimerScope::Session);
         self.rtc.session.streams.stream_rx(ssrc)
     }
 
     /// Obtain a recv stream by looking it up via mid/rid.
     pub fn stream_rx_by_mid(&mut self, mid: Mid, rid: Option<Rid>) -> Option<&mut StreamRx> {
         let midrid = MidRid(mid, rid);
-        self.rtc.session.streams.stream_rx_by_midrid(midrid)
+        let rtc = &mut *self.rtc;
+        let stream = rtc.session.streams.stream_rx_by_midrid(midrid)?;
+        rtc.scheduler
+            .invalidate(TimerScope::StreamRx(stream.ssrc()));
+        rtc.scheduler.invalidate(TimerScope::Session);
+        Some(stream)
     }
 
     /// Declare the intention to send data using the given SSRC.
@@ -331,6 +351,7 @@ impl<'a> DirectApi<'a> {
             media.add_to_rid_tx(rid);
         }
 
+        rtc.scheduler.invalidate(TimerScope::StreamTx(ssrc));
         let stream = rtc.session.streams.declare_stream_tx(ssrc, rtx, midrid);
 
         let size = if is_audio {
@@ -348,6 +369,7 @@ impl<'a> DirectApi<'a> {
     ///
     /// Returns true if stream existed and was removed.
     pub fn remove_stream_tx(&mut self, ssrc: Ssrc) -> bool {
+        self.rtc.scheduler.invalidate(TimerScope::StreamTx(ssrc));
         self.rtc.session.streams.remove_stream_tx(ssrc)
     }
 
@@ -355,13 +377,18 @@ impl<'a> DirectApi<'a> {
     ///
     /// The stream must first be declared using [`DirectApi::declare_stream_tx`].
     pub fn stream_tx(&mut self, ssrc: &Ssrc) -> Option<&mut StreamTx> {
+        self.rtc.scheduler.invalidate(TimerScope::StreamTx(*ssrc));
         self.rtc.session.streams.stream_tx(ssrc)
     }
 
     /// Obtain a send stream by looking it up via mid/rid.
     pub fn stream_tx_by_mid(&mut self, mid: Mid, rid: Option<Rid>) -> Option<&mut StreamTx> {
         let midrid = MidRid(mid, rid);
-        self.rtc.session.streams.stream_tx_by_midrid(midrid)
+        let rtc = &mut *self.rtc;
+        let stream = rtc.session.streams.stream_tx_by_midrid(midrid)?;
+        rtc.scheduler
+            .invalidate(TimerScope::StreamTx(stream.ssrc()));
+        Some(stream)
     }
 
     /// Reset a transmit stream to use a new SSRC and optionally a new RTX SSRC.
@@ -399,11 +426,13 @@ impl<'a> DirectApi<'a> {
             return None;
         }
 
+        let old_key = stream.ssrc();
         // Reset the stream with the new SSRC and RTX
         stream.reset_ssrc(new_ssrc, new_rtx);
+        self.rtc.scheduler.invalidate(TimerScope::StreamTx(old_key));
 
         // Return a reference to the updated stream
-        Some(stream)
+        self.rtc.session.streams.stream_tx_by_midrid(midrid)
     }
 
     /// Send a Picture Loss Indication (PLI, PT=206 FMT=1) for a media stream,

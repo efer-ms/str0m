@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
+use crate::Timer;
 use crate::config_mod::RtcpReportIntervals;
 use crate::format::CodecConfig;
 use crate::format::PayloadParams;
@@ -16,6 +17,7 @@ use crate::rtp_::{Bitrate, Pt};
 use crate::rtp_::{DlrrItem, Rtcp, RtcpFb, RtpHeader};
 use crate::rtp_::{MediaTime, SenderInfo};
 use crate::rtp_::{Mid, Rid, SeqNo};
+use crate::scheduler::{Scheduler, TimerScope};
 use crate::util::already_happened;
 
 pub use self::receive::StreamRx;
@@ -342,6 +344,10 @@ impl Streams {
         self.streams_tx.remove(&ssrc).is_some()
     }
 
+    pub(crate) fn streams_tx_iter(&self) -> impl Iterator<Item = (&Ssrc, &StreamTx)> {
+        self.streams_tx.iter()
+    }
+
     pub(crate) fn local_sender_ssrcs(&self) -> Vec<Ssrc> {
         self.streams_tx
             .values()
@@ -396,6 +402,168 @@ impl Streams {
         None
     }
 
+    pub(crate) fn poll_streams_timeout(&self, s: &mut Scheduler) {
+        s.arm_opt(
+            Timer::RxLookupCleanup,
+            (!self.rx_lookup.is_empty()).then_some(self.rx_lookup_at()),
+        );
+    }
+
+    pub(crate) fn poll_stream_tx_timeout(
+        &self,
+        ssrc: Ssrc,
+        intervals: RtcpReportIntervals,
+        s: &mut Scheduler,
+    ) {
+        if let Some(stream) = self.streams_tx.get(&ssrc) {
+            stream.poll_timeout(ssrc, intervals, s);
+        } else {
+            s.disarm(Timer::SenderReport(ssrc));
+            s.disarm(Timer::SendStream(ssrc));
+        }
+    }
+
+    pub(crate) fn poll_stream_rx_timeout(
+        &self,
+        ssrc: Ssrc,
+        intervals: RtcpReportIntervals,
+        s: &mut Scheduler,
+    ) {
+        if let Some(stream) = self.streams_rx.get(&ssrc) {
+            stream.poll_timeout(ssrc, intervals, s);
+        } else {
+            s.disarm(Timer::ReceiverReport(ssrc));
+            s.disarm(Timer::PauseCheck(ssrc));
+            s.disarm(Timer::KeyframeRequest(ssrc));
+            s.disarm(Timer::RembRequest(ssrc));
+        }
+    }
+
+    pub(crate) fn poll_timeout_all(&self, intervals: RtcpReportIntervals, s: &mut Scheduler) {
+        self.poll_streams_timeout(s);
+        for (&ssrc, stream) in &self.streams_tx {
+            stream.poll_timeout(ssrc, intervals, s);
+        }
+        for (&ssrc, stream) in &self.streams_rx {
+            stream.poll_timeout(ssrc, intervals, s);
+        }
+    }
+
+    pub(crate) fn handle_receiver_report(
+        &mut self,
+        now: Instant,
+        ssrc: Ssrc,
+        sender_ssrc: Ssrc,
+        intervals: RtcpReportIntervals,
+        feedback: &mut VecDeque<Rtcp>,
+        s: &mut Scheduler,
+    ) {
+        let Some(mid) = self
+            .streams_rx
+            .get(&ssrc)
+            .filter(|stream| !ssrc.is_probe() && stream.need_rr(now, intervals))
+            .map(|stream| stream.mid())
+        else {
+            return;
+        };
+        for (&other_ssrc, stream) in &mut self.streams_rx {
+            if stream.mid() == mid {
+                stream.create_rr_and_update(now, sender_ssrc, feedback);
+                s.invalidate(TimerScope::StreamRx(other_ssrc));
+            }
+        }
+    }
+
+    pub(crate) fn handle_sender_report(
+        &mut self,
+        now: Instant,
+        ssrc: Ssrc,
+        intervals: RtcpReportIntervals,
+        feedback: &mut VecDeque<Rtcp>,
+        s: &mut Scheduler,
+    ) -> bool {
+        let Some(mid) = self
+            .streams_tx
+            .get(&ssrc)
+            .filter(|stream| stream.need_sr(now, intervals))
+            .map(|stream| stream.mid())
+        else {
+            return false;
+        };
+        let mut emitted = false;
+        for (&other_ssrc, stream) in &mut self.streams_tx {
+            if stream.mid() == mid {
+                stream.create_sr_and_update(now, feedback);
+                s.invalidate(TimerScope::StreamTx(other_ssrc));
+                emitted = true;
+            }
+        }
+        emitted
+    }
+
+    pub(crate) fn handle_keyframe_request(
+        &mut self,
+        ssrc: Ssrc,
+        sender_ssrc: Ssrc,
+        feedback: &mut VecDeque<Rtcp>,
+    ) {
+        if let Some(stream) = self.streams_rx.get_mut(&ssrc) {
+            stream.maybe_create_keyframe_request(sender_ssrc, feedback);
+        }
+    }
+
+    pub(crate) fn handle_remb_request(
+        &mut self,
+        ssrc: Ssrc,
+        sender_ssrc: Ssrc,
+        feedback: &mut VecDeque<Rtcp>,
+    ) {
+        if let Some(stream) = self.streams_rx.get_mut(&ssrc) {
+            stream.maybe_create_remb_request(sender_ssrc, feedback);
+        }
+    }
+
+    pub(crate) fn handle_nack(
+        &mut self,
+        now: Instant,
+        sender_ssrc: Ssrc,
+        feedback: &mut VecDeque<Rtcp>,
+    ) {
+        for stream in self.streams_rx.values_mut() {
+            stream.maybe_create_nack(now, sender_ssrc, feedback);
+        }
+    }
+
+    pub(crate) fn handle_pause(&mut self, now: Instant, ssrc: Ssrc) {
+        if let Some(stream) = self.streams_rx.get_mut(&ssrc) {
+            stream.handle_timeout(now);
+        }
+    }
+
+    pub(crate) fn handle_send_stream(
+        &mut self,
+        now: Instant,
+        ssrc: Ssrc,
+        medias: &[Media],
+        codecs: &CodecConfig,
+    ) {
+        let Some(stream) = self.streams_tx.get_mut(&ssrc) else {
+            return;
+        };
+        let mid = stream.mid();
+        let get_media = move || (medias.iter().find(|m| m.mid() == mid).unwrap(), codecs);
+        stream.handle_timeout(now, get_media);
+    }
+
+    pub(crate) fn handle_rx_lookup_cleanup(&mut self, now: Instant) {
+        if now > self.rx_lookup_at() {
+            self.rx_lookup
+                .retain(|_, l| now - l.last_used <= RX_LOOKUP_EXPIRY);
+            self.last_rx_lookup_cleanup = now;
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn regular_feedback_at(&self, i: RtcpReportIntervals) -> Option<Instant> {
         let r = self
             .streams_rx
@@ -406,10 +574,12 @@ impl Streams {
         r.chain(s).min()
     }
 
+    #[cfg(test)]
     pub(crate) fn paused_at(&self) -> Option<Instant> {
         self.streams_rx.values().find_map(|s| s.paused_at())
     }
 
+    #[cfg(test)]
     pub(crate) fn send_stream(&self) -> Option<Instant> {
         if self.streams_tx.values().any(|s| s.need_timeout()) {
             Some(already_happened())
@@ -418,6 +588,7 @@ impl Streams {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn pending_request(&self) -> Option<Instant> {
         if self.streams_rx.values().any(|s| s.has_pending_request()) {
             Some(already_happened())

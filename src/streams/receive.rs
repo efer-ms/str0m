@@ -347,10 +347,38 @@ impl StreamRx {
         self.stats.rtt = rtt;
     }
 
+    pub(crate) fn poll_timeout(
+        &self,
+        ssrc: Ssrc,
+        intervals: RtcpReportIntervals,
+        s: &mut crate::scheduler::Scheduler,
+    ) {
+        if !ssrc.is_probe() {
+            s.arm(
+                crate::Timer::ReceiverReport(ssrc),
+                self.receiver_report_at(intervals),
+            );
+        } else {
+            s.disarm(crate::Timer::ReceiverReport(ssrc));
+        }
+        s.arm_opt(crate::Timer::PauseCheck(ssrc), self.paused_at());
+        s.arm_opt(
+            crate::Timer::KeyframeRequest(ssrc),
+            self.pending_request_keyframe
+                .map(|_| crate::util::already_happened()),
+        );
+        s.arm_opt(
+            crate::Timer::RembRequest(ssrc),
+            self.pending_request_remb
+                .map(|_| crate::util::already_happened()),
+        );
+    }
+
     pub(crate) fn paused_at(&self) -> Option<Instant> {
         self.check_paused_at
     }
 
+    #[cfg(test)]
     pub(crate) fn has_pending_request(&self) -> bool {
         self.pending_request_keyframe.is_some() || self.pending_request_remb.is_some()
     }

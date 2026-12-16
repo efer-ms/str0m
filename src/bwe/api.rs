@@ -1,6 +1,7 @@
 //! Bandwidth estimation.
 
 use crate::poll::RtcMut;
+use crate::scheduler::TimerScope;
 use crate::{Rtc, rtp_::Mid};
 
 pub use crate::rtp_::Bitrate;
@@ -86,6 +87,8 @@ impl<'a> Bwe<'a> {
     pub fn set_bitrate(&mut self, minimum: Bitrate, desired: Bitrate) {
         let mut m = self.0.mutate();
         m.session.set_bwe_bitrate(minimum, desired);
+        m.scheduler.invalidate(TimerScope::Bwe);
+        m.scheduler.invalidate(TimerScope::Pacer);
         // Reconfiguring BWE only re-arms the estimator/pacer timers; any probing
         // padding is produced later from the timeout path, so no event is queued.
         m.no_events();
@@ -101,6 +104,8 @@ impl<'a> Bwe<'a> {
     pub fn reset(&mut self, init_bitrate: Bitrate) {
         let mut m = self.0.mutate();
         m.session.reset_bwe(init_bitrate);
+        m.scheduler.invalidate(TimerScope::Bwe);
+        m.scheduler.invalidate(TimerScope::Pacer);
         // Resetting the estimator moves no output, only timers.
         m.no_events();
     }

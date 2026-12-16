@@ -17,8 +17,12 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
 use crate::Reason;
+use crate::Timer;
 use crate::rtp_::{Bitrate, DataSize, TwccClusterId, TwccSendRecord, TwccSeq};
+use crate::scheduler::Scheduler;
+#[cfg(test)]
 use crate::util::Soonest;
 
 mod alr_detector;
@@ -103,8 +107,13 @@ impl Bwe {
         self.smoother.poll(smoothing)
     }
 
+    #[cfg(test)]
     pub fn poll_timeout(&self) -> (Option<Instant>, Reason) {
         self.bwe.poll_timeout()
+    }
+
+    pub(crate) fn poll_timeout_into(&self, s: &mut Scheduler) {
+        self.bwe.poll_timeout_into(s);
     }
 
     pub fn last_estimate(&self) -> Option<Bitrate> {
@@ -352,6 +361,16 @@ impl SendSideBandwidthEstimator {
         self.propagate_estimate();
     }
 
+    pub(crate) fn poll_timeout_into(&self, s: &mut Scheduler) {
+        s.arm(Timer::BweDelayControl, self.delay_controller.poll_timeout());
+        s.arm(Timer::BweProbeControl, self.probe_control.poll_timeout());
+        s.arm(
+            Timer::BweProbeEstimator,
+            self.probe_estimator.poll_timeout(),
+        );
+    }
+
+    #[cfg(test)]
     pub fn poll_timeout(&self) -> (Option<Instant>, Reason) {
         let delay_timeout = Some(self.delay_controller.poll_timeout());
         let probe_timeout = Some(self.probe_control.poll_timeout());
