@@ -30,6 +30,9 @@ pub use error::SctpError;
 mod random;
 pub(crate) use random::{check as check_random, install as install_random};
 
+mod pending;
+use pending::SctpPending;
+
 /// Default bytes that can be buffered inside str0m across all streams.
 ///
 /// Configured by `RtcConfig::set_sctp_max_buffered_amount`.
@@ -49,6 +52,7 @@ pub(crate) struct RtcSctp {
     assoc: Option<Association>,
     // Sorted by `id` so lookups can binary search. Keep it that way.
     entries: Vec<StreamEntry>,
+    pending: SctpPending,
     // Stream ids that still owe a `StreamEvent::ResetComplete`,
     // thos ids needs to be held back from reuse.
     reset_pending: HashSet<u16>,
@@ -314,6 +318,7 @@ impl RtcSctp {
             handle: AssociationHandle(0), // temporary
             assoc: None,
             entries: Vec::new(),
+            pending: SctpPending::default(),
             reset_pending: HashSet::new(),
             reset_complete: VecDeque::new(),
             pushed_back_transmit: None,
@@ -412,6 +417,8 @@ impl RtcSctp {
             // Normal server path: wait for the remote to initiate.
             set_state(&mut self.state, RtcSctpState::AwaitRemoteAssociation);
         }
+
+        self.pending.mark_needs_poll();
 
         Ok(())
     }
@@ -530,6 +537,7 @@ impl RtcSctp {
         if entry.config.is_some() {
             warn!("Stream is already configured: {}", id);
             entry.do_close = true;
+            self.pending.mark_pending(id);
             return;
         } else {
             entry.config = Some(config);
@@ -550,20 +558,24 @@ impl RtcSctp {
                 // still AwaitConfig. Close the channel gracefully instead of panicking.
                 let Some(assoc) = self.assoc.as_mut() else {
                     entry.do_close = true;
+                    self.pending.mark_pending(id);
                     return;
                 };
                 let Ok(mut stream) = assoc.stream(entry.id) else {
                     entry.do_close = true;
+                    self.pending.mark_pending(id);
                     return;
                 };
 
                 if !entry.configure_reliability(&mut stream) {
+                    self.pending.mark_pending(id);
                     return;
                 }
 
                 entry.set_state(StreamEntryState::Open);
             }
         }
+        self.pending.mark_pending(id);
     }
 
     /// Close stream.
@@ -573,6 +585,7 @@ impl RtcSctp {
 
             // Explicitly close the sctp stream to allow re-use of the same id.
             let _ = self.sctp_propagate_close(id);
+            self.pending.mark_pending(id);
         }
     }
 
@@ -585,7 +598,9 @@ impl RtcSctp {
             return Ok(());
         }
 
-        Ok(assoc.shutdown()?)
+        assoc.shutdown()?;
+        self.pending.mark_needs_poll();
+        Ok(())
     }
 
     pub fn is_open(&self, id: u16) -> bool {
@@ -607,16 +622,7 @@ impl RtcSctp {
         };
 
         // The amount currently buffered.
-        let total: usize = self
-            .entries
-            .iter()
-            .filter_map(|e| {
-                assoc
-                    .stream(e.id)
-                    .ok()
-                    .and_then(|s| s.buffered_amount().ok())
-            })
-            .sum();
+        let total = self.pending.buffered_total(assoc);
 
         self.max_buffered_amount.saturating_sub(total)
     }
@@ -637,6 +643,13 @@ impl RtcSctp {
             return Err(SctpError::WriteBeforeEstablished);
         }
 
+        let timed_lifetime = match rec.config.as_ref().map(|c| c.reliability) {
+            Some(Reliability::MaxPacketLifetime { lifetime }) => {
+                Some(Duration::from_millis(u64::from(lifetime)))
+            }
+            _ => None,
+        };
+
         let mut stream = assoc.stream(id)?;
 
         let ppi = if binary {
@@ -651,7 +664,14 @@ impl RtcSctp {
             PayloadProtocolIdentifier::String
         };
 
-        Ok(stream.write_with_ppi(buf, ppi)?)
+        let written = stream.write_with_ppi(buf, ppi)?;
+        self.pending.mark_buffered(id);
+        if let Some(lifetime) = timed_lifetime {
+            self.pending
+                .mark_timed_write(id, buf.is_empty(), self.last_now, lifetime);
+        }
+        self.pending.mark_needs_poll();
+        Ok(written)
     }
 
     pub fn buffered_amount(&mut self, id: u16) -> usize {
@@ -672,10 +692,13 @@ impl RtcSctp {
 
         // This update will be propagated on next poll.
         entry.buffered_threshold.set(threshold);
+        self.pending.mark_pending(id);
     }
 
     pub fn handle_input(&mut self, now: Instant, data: &[u8]) {
         trace!("Handle input: {}", data.len());
+        self.pending.mark_needs_poll();
+        self.pending.requeue_all_retry_opens();
 
         // TODO, remove Bytes in sctp and just use &[u8].
         let data = data.to_vec().into();
@@ -719,7 +742,9 @@ impl RtcSctp {
         self.last_now = now;
 
         // Remove closed entries.
-        self.entries.retain(|e| e.state != StreamEntryState::Closed);
+        if self.pending.take_has_closed_entries() {
+            self.entries.retain(|e| e.state != StreamEntryState::Closed);
+        }
 
         let Some(assoc) = &mut self.assoc else {
             // No association can produce output. Keep the timer wake because
@@ -728,21 +753,45 @@ impl RtcSctp {
             return;
         };
 
-        assoc.handle_timeout(now);
+        let retry_due = self.pending.retry_due(now);
+        let assoc_due = assoc.poll_timeout().is_some_and(|t| now >= t);
+        let has_timed = self.pending.has_timed_data(assoc);
+        if !retry_due && !assoc_due && !has_timed {
+            wake.no_events();
+            wake.no_timeout();
+            return;
+        }
 
-        // propagate events between endpoint and association.
-        while let Some(e) = assoc.poll_endpoint_event() {
-            if let Some(ae) = self.endpoint.handle_event(self.handle, e) {
-                assoc.handle_event(ae);
+        if retry_due {
+            self.pending
+                .advance_retry_deadline(now, STREAM_OPEN_RETRY_INTERVAL);
+        }
+
+        if assoc_due {
+            assoc.handle_timeout(now);
+
+            // propagate events between endpoint and association.
+            while let Some(e) = assoc.poll_endpoint_event() {
+                if let Some(ae) = self.endpoint.handle_event(self.handle, e) {
+                    assoc.handle_event(ae);
+                }
             }
         }
+
+        self.pending.mark_needs_poll();
     }
 
     pub fn poll(&mut self) -> Option<SctpEvent> {
+        if !self.pending.needs_poll() {
+            return None;
+        }
+
         let r = self.do_poll();
 
         if let Some(r) = &r {
             trace!("Poll {:?}", r);
+        } else {
+            self.pending.on_poll_drained(self.last_now);
         }
 
         r
@@ -762,7 +811,9 @@ impl RtcSctp {
             // Remove closed entries. handle_timeout() also does this, but the
             // remote can reuse a stream id (its reset handshake completed) before
             // our next timeout.
-            self.entries.retain(|e| e.state != StreamEntryState::Closed);
+            if self.pending.take_has_closed_entries() {
+                self.entries.retain(|e| e.state != StreamEntryState::Closed);
+            }
 
             if let Some(t) = self.pushed_back_transmit.take() {
                 return Some(SctpEvent::Transmit { packets: t });
@@ -796,6 +847,7 @@ impl RtcSctp {
                     // No reset can complete on a dead association.
                     self.reset_pending.clear();
                     self.reset_complete.clear();
+                    self.pending.clear_all_retries();
                     return Some(SctpEvent::AssociationLost);
                 }
 
@@ -808,6 +860,7 @@ impl RtcSctp {
                                 StreamEntryState::AwaitConfig,
                                 "readable/writable",
                             );
+                            self.pending.mark_pending(id);
                         }
                         StreamEvent::Finished { id } | StreamEvent::Stopped { id, .. } => {
                             // sctp-proto unregistered it when a reset arrived.
@@ -827,6 +880,7 @@ impl RtcSctp {
                                 {
                                     debug!("Stream {} finished", id);
                                     entry.do_close = true;
+                                    self.pending.mark_pending(id);
                                 }
                             }
                         }
@@ -835,6 +889,7 @@ impl RtcSctp {
                             debug!("Stream {} reset complete", id);
                             self.reset_pending.remove(&id);
                             self.reset_complete.push_back(id);
+                            self.pending.requeue_retry_open(id);
                         }
                         StreamEvent::BufferedAmountLow { id } => {
                             return Some(SctpEvent::BufferedAmountLow { id });
@@ -849,7 +904,13 @@ impl RtcSctp {
                 return None;
             }
 
-            for entry in self.entries.iter_mut() {
+            // Process only streams with pending work rather than walking all open channels.
+            while let Some(id) = self.pending.pop_pending() {
+                let Ok(idx) = entry_index(&self.entries, id) else {
+                    continue;
+                };
+                let assoc = self.assoc.as_mut().unwrap();
+                let entry = &mut self.entries[idx];
                 let want_open = entry.state == StreamEntryState::AwaitOpen;
 
                 if want_open {
@@ -881,6 +942,9 @@ impl RtcSctp {
                                     Ok(l) => {
                                         assert!(n == l);
                                         entry.set_state(StreamEntryState::AwaitDcepAck);
+                                        self.pending.clear_retry_open(id);
+                                        self.pending.mark_buffered(id);
+                                        self.pending.mark_pending(id);
 
                                         // Start over with polling, since we might have caused
                                         // some network traffic by writing the DcepOpen.
@@ -942,6 +1006,11 @@ impl RtcSctp {
                                         "Stream {} open blocked ({:?}), will retry",
                                         entry.id, e
                                     );
+                                    self.pending.enqueue_retry_open(
+                                        id,
+                                        self.last_now,
+                                        STREAM_OPEN_RETRY_INTERVAL,
+                                    );
                                     continue;
                                 }
 
@@ -990,6 +1059,8 @@ impl RtcSctp {
 
                     let label = config.label.clone();
                     entry.set_state(StreamEntryState::Open);
+                    self.pending.clear_retry_open(id);
+                    self.pending.mark_pending(id);
 
                     return Some(SctpEvent::Open {
                         id: entry.id,
@@ -1013,6 +1084,7 @@ impl RtcSctp {
                         // This is expected on browser refresh or similar abrupt shutdown.
                         debug!("Getting stream {} failed: {:?}", entry.id, e);
                         entry.do_close = true;
+                        self.pending.mark_pending(id);
                         continue 'restart;
                     }
                 };
@@ -1025,6 +1097,7 @@ impl RtcSctp {
                         debug!("Setting buffered_amount_low_threshold failed: {:?}", e);
                         entry.do_close = true;
                         entry.buffered_threshold = BufferedThresholdConfig::Unconfigured;
+                        self.pending.mark_pending(id);
                         continue 'restart;
                     }
 
@@ -1040,6 +1113,7 @@ impl RtcSctp {
                                 PayloadProtocolIdentifier::Binary
                                     | PayloadProtocolIdentifier::BinaryEmpty
                             );
+                            self.pending.mark_pending(id);
                             return Some(SctpEvent::Data {
                                 id: entry.id,
                                 binary,
@@ -1058,6 +1132,7 @@ impl RtcSctp {
                                     Err(e) => {
                                         warn!("Failed to read incoming DCEP {}: {:?}", entry.id, e);
                                         entry.do_close = true;
+                                        self.pending.mark_pending(id);
                                         continue 'restart;
                                     }
                                 };
@@ -1072,6 +1147,7 @@ impl RtcSctp {
                                 // Without this, the DCEP-receiving side of an in-band channel sends
                                 // with stream defaults: ordered and fully reliable.
                                 if !entry.configure_reliability(&mut stream) {
+                                    self.pending.mark_pending(id);
                                     continue 'restart;
                                 }
 
@@ -1082,6 +1158,8 @@ impl RtcSctp {
                                     Ok(l) => {
                                         assert!(obuf.len() == l);
                                         entry.set_state(StreamEntryState::Open);
+                                        self.pending.mark_buffered(id);
+                                        self.pending.mark_pending(id);
 
                                         return Some(SctpEvent::Open {
                                             id: entry.id,
@@ -1110,15 +1188,18 @@ impl RtcSctp {
                                 if let Err(e) = res {
                                     warn!("Failed to read incoming DCEP ACK {}: {:?}", entry.id, e);
                                     entry.do_close = true;
+                                    self.pending.mark_pending(id);
                                     continue 'restart;
                                 }
 
                                 entry.set_state(StreamEntryState::Open);
                                 let config = entry.config.as_ref().expect("config when DcepAck");
+                                let label = config.label.clone();
+                                self.pending.mark_pending(id);
 
                                 return Some(SctpEvent::Open {
                                     id: entry.id,
-                                    label: config.label.clone(),
+                                    label,
                                 });
                             }
                             _ => {
@@ -1127,6 +1208,7 @@ impl RtcSctp {
                                     entry.id, entry.state
                                 );
                                 entry.do_close = true;
+                                self.pending.mark_pending(id);
                                 continue 'restart;
                             }
                         }
@@ -1134,6 +1216,7 @@ impl RtcSctp {
                     Ok(None) => continue,
                     Err(_) => {
                         entry.do_close = true;
+                        self.pending.mark_pending(id);
                         continue 'restart;
                     }
                 }
@@ -1160,11 +1243,7 @@ impl RtcSctp {
         //
         // Returning a wakeup while any entry retries guarantees the open
         // either resolves or fails within STREAM_OPEN_TIMEOUT.
-        let retry_timeout = self
-            .entries
-            .iter()
-            .any(|e| e.state == StreamEntryState::AwaitOpen && e.open_deadline.is_some())
-            .then(|| self.last_now + STREAM_OPEN_RETRY_INTERVAL);
+        let retry_timeout = self.pending.next_retry_at();
 
         match (assoc_timeout, retry_timeout) {
             (Some(a), Some(r)) => Some(a.min(r)),
@@ -1176,6 +1255,7 @@ impl RtcSctp {
         trace!("Push back transmit: {}", data.len());
         assert!(self.pushed_back_transmit.is_none());
         self.pushed_back_transmit = Some(data);
+        self.pending.mark_needs_poll();
     }
 
     fn poll_transmit(&mut self) -> Option<Transmit> {
@@ -1198,6 +1278,8 @@ impl RtcSctp {
     ///
     /// Returns whether a reset handshake is outstanding for `stream_id`.
     fn sctp_propagate_close(&mut self, stream_id: u16) -> bool {
+        self.pending.on_close(stream_id);
+
         let did_reset = match self.assoc.as_mut().map(|assoc| assoc.stream(stream_id)) {
             // `close()` only fails on the reset, which needs an established
             // association. Closing a channel while the association is shutting down
@@ -1733,6 +1815,7 @@ mod tests {
                 buffered_threshold: BufferedThresholdConfig::Unconfigured,
             },
         );
+        client.pending.mark_pending(stream_id);
 
         // The first poll retries instead of failing (arms the deadline).
         let event = client.do_poll();
@@ -1785,6 +1868,7 @@ mod tests {
                 buffered_threshold: BufferedThresholdConfig::Unconfigured,
             },
         );
+        client.pending.mark_pending(stream_id);
 
         for _ in 0..10 {
             match client.do_poll() {
@@ -1912,5 +1996,237 @@ mod tests {
 
         let small_sctp = new_sctp(900, LOCAL_MAX_MESSAGE_SIZE);
         assert_eq!(small_sctp.max_payload_size(), 900 - overhead);
+    }
+
+    #[test]
+    fn handle_timeout_readiness_suppression() {
+        let (mut client, _server) = connect_client_server();
+        client.open_stream(
+            0,
+            ChannelConfig {
+                label: "t".to_string(),
+                ordered: true,
+                reliability: Reliability::Reliable,
+                negotiated: Some(0),
+                protocol: String::new(),
+            },
+        );
+        while client.poll().is_some() {}
+        // Write without delivering to server so sctp-proto arms a T3-rtx timer.
+        client.write(0, true, b"ping").unwrap();
+        while client.poll().is_some() {}
+
+        let deadline = client.poll_timeout().expect("SCTP T3-rtx timeout");
+
+        // Before deadline: both readiness flags stay suppressed and deadline unchanged.
+        let before = deadline - Duration::from_millis(1);
+        let mut readiness = crate::poll::Readiness::idle();
+        client.handle_timeout(before, &mut readiness.wake());
+        assert!(!readiness.wants_events());
+        assert!(!readiness.wants_timeout());
+        assert_eq!(client.poll_timeout(), Some(deadline));
+
+        // Pre-existing wakes from other subsystems are preserved.
+        let mut readiness = crate::poll::Readiness::armed();
+        client.handle_timeout(before, &mut readiness.wake());
+        assert!(readiness.wants_events());
+        assert!(readiness.wants_timeout());
+
+        // At deadline: both flags wake and timeout advances.
+        let mut readiness = crate::poll::Readiness::idle();
+        client.handle_timeout(deadline, &mut readiness.wake());
+        assert!(readiness.wants_events());
+        assert!(readiness.wants_timeout());
+        assert!(matches!(client.poll(), Some(SctpEvent::Transmit { .. })));
+    }
+
+    #[test]
+    fn handle_timeout_retry_only_deadline_readiness() {
+        let (mut client, _server) = connect_client_server();
+        let stream_id = 0;
+        client
+            .assoc
+            .as_mut()
+            .unwrap()
+            .open_stream(stream_id, PayloadProtocolIdentifier::Unknown)
+            .unwrap();
+        assert_eq!(client.assoc.as_mut().unwrap().poll_timeout(), None);
+
+        insert_entry(
+            &mut client.entries,
+            StreamEntry {
+                config: Some(ChannelConfig {
+                    label: "retry".to_string(),
+                    negotiated: None,
+                    ..Default::default()
+                }),
+                state: StreamEntryState::AwaitOpen,
+                id: stream_id,
+                do_close: false,
+                open_deadline: None,
+                buffered_threshold: BufferedThresholdConfig::Unconfigured,
+            },
+        );
+        client.pending.mark_pending(stream_id);
+        assert!(client.poll().is_none());
+
+        let retry_at = client.poll_timeout().expect("retry deadline");
+        let before = retry_at - Duration::from_millis(1);
+        let mut readiness = crate::poll::Readiness::idle();
+        client.handle_timeout(before, &mut readiness.wake());
+        assert!(!readiness.wants_events());
+        assert!(!readiness.wants_timeout());
+        assert_eq!(client.poll_timeout(), Some(retry_at));
+
+        // At retry_at (with no association timer due), both flags wake and retry runs.
+        let mut readiness = crate::poll::Readiness::idle();
+        client.handle_timeout(retry_at, &mut readiness.wake());
+        assert!(readiness.wants_events());
+        assert!(readiness.wants_timeout());
+        assert!(client.poll_timeout().unwrap() > retry_at);
+    }
+
+    #[test]
+    fn handle_timeout_expires_timed_data_before_t3() {
+        let (mut client, _server) = connect_client_server();
+        let start = client.last_now;
+        client.open_stream(
+            0,
+            ChannelConfig {
+                label: "timed".to_string(),
+                ordered: false,
+                reliability: Reliability::MaxPacketLifetime { lifetime: 10 },
+                negotiated: Some(0),
+                protocol: String::new(),
+            },
+        );
+        while client.poll().is_some() {}
+        client.set_buffered_amount_low_threshold(0, 1);
+        while client.poll().is_some() {}
+
+        client.write(0, true, b"ping").unwrap();
+        while client.poll().is_some() {}
+        assert_eq!(client.buffered_amount(0), 4);
+        let t3 = client.poll_timeout().expect("T3-rtx armed");
+        assert!(t3 > start + Duration::from_millis(50));
+
+        // Advance past the 10ms lifetime while still well before T3-rtx.
+        let expired_at = start + Duration::from_millis(11);
+        let mut readiness = crate::poll::Readiness::idle();
+        client.handle_timeout(expired_at, &mut readiness.wake());
+        assert!(readiness.wants_events());
+        assert!(readiness.wants_timeout());
+
+        let mut saw_transmit = false;
+        let mut saw_low = false;
+        while let Some(ev) = client.poll() {
+            match ev {
+                SctpEvent::Transmit { .. } => saw_transmit = true,
+                SctpEvent::BufferedAmountLow { id: 0 } => saw_low = true,
+                _ => {}
+            }
+        }
+        assert!(saw_transmit, "expected FORWARD-TSN transmit");
+        assert!(saw_low, "expected BufferedAmountLow after expiry");
+        assert_eq!(client.buffered_amount(0), 0);
+
+        // Once timed bytes are freed, idle time advances before T3 suppress readiness again.
+        let mut readiness = crate::poll::Readiness::idle();
+        client.handle_timeout(start + Duration::from_millis(12), &mut readiness.wake());
+        assert!(!readiness.wants_events());
+        assert!(!readiness.wants_timeout());
+    }
+
+    #[test]
+    fn close_during_in_band_await_open_delivers_close() {
+        let (mut client, _server) = connect_client_server();
+        client.open_stream(
+            0,
+            ChannelConfig {
+                label: "inband".to_string(),
+                negotiated: None,
+                ..Default::default()
+            },
+        );
+        client.close_stream(0);
+
+        let mut saw_close = false;
+        while let Some(ev) = client.poll() {
+            if matches!(ev, SctpEvent::Close { id: 0, .. }) {
+                saw_close = true;
+            }
+        }
+        assert!(
+            saw_close,
+            "close recorded during AwaitOpen must be delivered"
+        );
+    }
+
+    #[test]
+    fn reused_stream_id_buffered_amount_counted_once() {
+        let (mut client, mut server) = connect_client_server();
+        let mut now = client.last_now;
+        let pump = |a: &mut RtcSctp, b: &mut RtcSctp, now: &mut Instant| {
+            for _ in 0..16 {
+                let mut moved = false;
+                while let Some(ev) = a.poll() {
+                    if let SctpEvent::Transmit { packets } = ev {
+                        for p in packets {
+                            b.handle_input(*now, &p);
+                            moved = true;
+                        }
+                    }
+                }
+                while let Some(ev) = b.poll() {
+                    if let SctpEvent::Transmit { packets } = ev {
+                        for p in packets {
+                            a.handle_input(*now, &p);
+                            moved = true;
+                        }
+                    }
+                }
+                if !moved {
+                    // Advance past delayed-SACK timers so RFC 6525 resets complete.
+                    let next = match (a.poll_timeout(), b.poll_timeout()) {
+                        (Some(t1), Some(t2)) => Some(t1.min(t2)),
+                        (t1, t2) => t1.or(t2),
+                    };
+                    let Some(next) = next.filter(|&t| t <= *now + Duration::from_secs(1)) else {
+                        break;
+                    };
+                    *now = next;
+                    let mut r = crate::poll::Readiness::armed();
+                    a.handle_timeout(*now, &mut r.wake());
+                    b.handle_timeout(*now, &mut r.wake());
+                }
+            }
+        };
+
+        let cfg = ChannelConfig {
+            label: "reuse".to_string(),
+            negotiated: Some(0),
+            ..Default::default()
+        };
+        client.open_stream(0, cfg.clone());
+        server.open_stream(0, cfg.clone());
+        pump(&mut client, &mut server, &mut now);
+        // Write on generation 1 without calling `available()`, then close and reset.
+        client.write(0, true, b"gen1").unwrap();
+        pump(&mut client, &mut server, &mut now);
+        client.close_stream(0);
+        pump(&mut client, &mut server, &mut now);
+
+        // Reopen stream 0 without any intervening `available()` call.
+        client.open_stream(0, cfg.clone());
+        server.open_stream(0, cfg);
+        pump(&mut client, &mut server, &mut now);
+
+        // Write 10 bytes on generation 2 (undelivered) and verify available() deducts 10, not 20.
+        client.write(0, true, &[7u8; 10]).unwrap();
+        assert_eq!(
+            client.available(),
+            DEFAULT_MAX_BUFFERED_AMOUNT - 10,
+            "buffered bytes on reused stream ID must be counted once"
+        );
     }
 }

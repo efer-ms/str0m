@@ -1,5 +1,6 @@
 //! Data channel related types.
 
+use std::collections::{HashMap, VecDeque};
 use std::{fmt, str, time::Instant};
 
 use crate::poll::{RtcMut, Wake};
@@ -172,7 +173,16 @@ impl fmt::Debug for ChannelData {
 
 #[derive(Debug, Default)]
 pub(crate) struct ChannelHandler {
+    // Sorted by monotonic `ChannelId` so lookups can binary search.
     allocations: Vec<ChannelAllocation>,
+    /// O(1) lookup from assigned `sctp_stream_id` to `ChannelId`.
+    by_stream_id: HashMap<u16, ChannelId>,
+    /// Channel IDs awaiting an `sctp_stream_id`, kept in creation order.
+    unallocated: Vec<ChannelId>,
+    /// Channel IDs with both `sctp_stream_id` and `config` awaiting `open_stream`.
+    unopened: VecDeque<ChannelId>,
+    /// Lowest potentially free automatic stream ID for our parity.
+    next_auto_id: Option<u16>,
     next_channel_id: usize,
     /// Stream IDs of closed channels whose reset handshake is still
     /// outstanding, excluded from allocation until it completes.
@@ -208,10 +218,13 @@ impl ChannelHandler {
         // and leave `sctp_stream_id` unset.
         let negotiated_stream_id = config.negotiated;
         if let Some(sctp_stream_id) = negotiated_stream_id {
-            let exists = self.allocations.iter().any(|a| {
-                a.sctp_stream_id == Some(sctp_stream_id)
-                    || a.negotiated_stream_id == Some(sctp_stream_id)
-            });
+            let exists = self.by_stream_id.contains_key(&sctp_stream_id)
+                || self.unallocated.iter().any(|&cid| {
+                    self.alloc_index(cid)
+                        .ok()
+                        .and_then(|i| self.allocations[i].negotiated_stream_id)
+                        == Some(sctp_stream_id)
+                });
             assert!(
                 !exists,
                 "sctp_stream_id ({}) exists already",
@@ -229,33 +242,34 @@ impl ChannelHandler {
 
         debug!("Allocate channel id: {:?}", id);
         self.allocations.push(alloc);
+        self.unallocated.push(id);
 
         id
     }
 
+    fn alloc_index(&self, id: ChannelId) -> Result<usize, usize> {
+        self.allocations.binary_search_by_key(&id.0, |a| a.id.0)
+    }
+
     pub fn confirm(&mut self, id: ChannelId, config: ChannelConfig) {
-        let a = self
-            .allocations
-            .iter_mut()
-            .find(|a| a.id == id)
-            .expect("Entry for issued channel id");
+        let idx = self.alloc_index(id).expect("Entry for issued channel id");
+        let a = &mut self.allocations[idx];
+        if a.sctp_stream_id.is_some() && a.config.is_none() {
+            self.unopened.push_back(id);
+        }
         a.config = Some(config);
     }
 
     /// For translating sctp stream id to ChannelId. Any event out of sctp goes via this.
     pub fn channel_id_by_stream_id(&self, sctp_stream_id: u16) -> Option<ChannelId> {
-        self.allocations
-            .iter()
-            .find(|a| a.sctp_stream_id == Some(sctp_stream_id))
-            .map(|a| a.id)
+        self.by_stream_id.get(&sctp_stream_id).copied()
     }
 
     /// Look up sctp stream id for channel id.
     pub fn stream_id_by_channel_id(&self, id: ChannelId) -> Option<u16> {
-        self.allocations
-            .iter()
-            .find(|a| a.id == id)
-            .and_then(|a| a.sctp_stream_id)
+        self.alloc_index(id)
+            .ok()
+            .and_then(|idx| self.allocations[idx].sctp_stream_id)
     }
 
     pub(crate) fn handle_timeout(&mut self, _now: Instant, sctp: &mut RtcSctp, wake: &mut Wake) {
@@ -293,21 +307,21 @@ impl ChannelHandler {
     }
 
     fn need_allocation(&self) -> bool {
-        self.allocations
-            .iter()
-            .filter(|a| a.sctp_stream_id.is_none())
-            .any(|a| match a.negotiated_stream_id {
+        self.unallocated.iter().any(|&id| {
+            let Ok(idx) = self.alloc_index(id) else {
+                return false;
+            };
+            match self.allocations[idx].negotiated_stream_id {
                 // A negotiated id that is still held cannot be allocated yet.
                 Some(want) => !self.is_held(want),
                 // Neither can an automatic one while every id is taken.
                 None => self.exhausted_parity.is_none(),
-            })
+            }
+        })
     }
 
     fn need_open(&self) -> bool {
-        self.allocations
-            .iter()
-            .any(|a| a.config.is_some() && a.sctp_stream_id.is_some())
+        !self.unopened.is_empty()
     }
 
     // Do automatic allocations of sctp stream id.
@@ -321,35 +335,36 @@ impl ChannelHandler {
         // streams are picked based on the DTLS role (the client picks even
         // stream identifiers, and the server picks odd stream identifiers).
         let base = if sctp.is_client() { 0 } else { 1 };
+        let mut next_proposed = self.next_auto_id.filter(|&p| p % 2 == base).unwrap_or(base);
 
-        let mut taken: Vec<u16> = self
-            .allocations
-            .iter()
-            .filter_map(|a| a.sctp_stream_id)
-            .chain(self.closed_stream_ids.iter().copied())
-            .collect();
+        let pending = std::mem::take(&mut self.unallocated);
+        let mut still_unallocated = Vec::new();
 
-        for a in &mut self.allocations {
-            if a.sctp_stream_id.is_some() {
+        for id in pending {
+            let Ok(idx) = self.alloc_index(id) else {
+                continue;
+            };
+            if self.allocations[idx].sctp_stream_id.is_some() {
                 continue;
             }
 
             // Out-of-band negotiated. The user picked the id, all we do is wait until
             // no closed generation of it is still awaiting its reset handshake.
-            if let Some(want) = a.negotiated_stream_id {
-                if taken.contains(&want) {
+            if let Some(want) = self.allocations[idx].negotiated_stream_id {
+                if self.by_stream_id.contains_key(&want) || self.is_held(want) {
                     debug!("Negotiated stream id {} still held, retry later", want);
+                    still_unallocated.push(id);
                     continue;
                 }
 
-                debug!("Associate negotiated stream id {:?} => {}", a.id, want);
-                a.sctp_stream_id = Some(want);
-                taken.push(want);
+                debug!("Associate negotiated stream id {:?} => {}", id, want);
+                self.assign_stream_id(idx, want);
                 continue;
             }
 
             // Every id is taken until one is released, walking them again finds nothing.
             if self.exhausted_parity.is_some() {
+                still_unallocated.push(id);
                 continue;
             }
 
@@ -357,31 +372,48 @@ impl ChannelHandler {
             //
             // A remote peer can fill every id (sctp-proto enforces no stream-count),
             // the next allocation could overflow, instead fail the allocation gracefully.
-            let mut proposed = base;
-            while taken.contains(&proposed) {
+            let mut proposed = next_proposed;
+            while self.by_stream_id.contains_key(&proposed) || self.is_held(proposed) {
                 match proposed.checked_add(2) {
                     Some(next) => proposed = next,
                     None => break, // id space for this parity is exhausted
                 }
             }
 
-            if taken.contains(&proposed) {
+            if self.by_stream_id.contains_key(&proposed) || self.is_held(proposed) {
                 // The loop overflowed, no id is free. Retried once one is released.
-                warn!("SCTP stream id space exhausted, cannot allocate {:?}", a.id);
+                warn!("SCTP stream id space exhausted, cannot allocate {:?}", id);
                 self.exhausted_parity = Some(base);
+                still_unallocated.push(id);
                 continue;
             }
 
             // Found the next free.
-            debug!("Associate stream id {:?} => {}", a.id, proposed);
-            a.sctp_stream_id = Some(proposed);
-            taken.push(proposed);
+            debug!("Associate stream id {:?} => {}", id, proposed);
+            self.assign_stream_id(idx, proposed);
+            next_proposed = proposed.checked_add(2).unwrap_or(proposed);
+        }
+
+        self.unallocated = still_unallocated;
+        self.next_auto_id = Some(next_proposed);
+    }
+
+    fn assign_stream_id(&mut self, idx: usize, sctp_stream_id: u16) {
+        let a = &mut self.allocations[idx];
+        a.sctp_stream_id = Some(sctp_stream_id);
+        self.by_stream_id.insert(sctp_stream_id, a.id);
+        if a.config.is_some() {
+            self.unopened.push_back(a.id);
         }
     }
 
     // Actually open channels.
     fn open_channels(&mut self, sctp: &mut RtcSctp) {
-        for a in &mut self.allocations {
+        while let Some(id) = self.unopened.pop_front() {
+            let Ok(idx) = self.alloc_index(id) else {
+                continue;
+            };
+            let a = &mut self.allocations[idx];
             // The stream id must be known before the config is taken. A negotiated
             // channel waiting out a previous incarnation's reset has no id yet, and
             // consuming its config here would leave nothing to open it with once the
@@ -407,31 +439,24 @@ impl ChannelHandler {
     }
 
     pub fn ensure_channel_id_for(&mut self, sctp_stream_id: u16) {
-        let exists = self
-            .allocations
-            .iter()
-            .any(|a| a.sctp_stream_id == Some(sctp_stream_id));
-
-        if !exists {
-            let id = self.next_channel_id();
-            let alloc = ChannelAllocation {
-                id,
-                sctp_stream_id: Some(sctp_stream_id),
-                negotiated_stream_id: None,
-                config: None,
-            };
-            self.allocations.push(alloc);
+        if self.by_stream_id.contains_key(&sctp_stream_id) {
+            return;
         }
+
+        let id = self.next_channel_id();
+        let alloc = ChannelAllocation {
+            id,
+            sctp_stream_id: Some(sctp_stream_id),
+            negotiated_stream_id: None,
+            config: None,
+        };
+        self.allocations.push(alloc);
+        self.by_stream_id.insert(sctp_stream_id, id);
     }
 
     // NB: Maybe this should still be &mut self or even `self` to prove singular ownership
     pub fn close_channel(&self, id: ChannelId, sctp: &mut RtcSctp) {
-        if let Some(sctp_stream_id) = self
-            .allocations
-            .iter()
-            .find(|a| a.id == id)
-            .and_then(|s| s.sctp_stream_id)
-        {
+        if let Some(sctp_stream_id) = self.stream_id_by_channel_id(id) {
             sctp.close_stream(sctp_stream_id);
         }
     }
@@ -451,16 +476,19 @@ impl ChannelHandler {
 
     /// An id was released. Retry an exhausted allocation if it is free and of our parity.
     fn stream_id_released(&mut self, sctp_stream_id: u16) {
-        if self.exhausted_parity != Some(sctp_stream_id % 2) {
-            return;
-        }
-
         // Another held generation or a channel can still occupy the id.
         let is_allocated = self.channel_id_by_stream_id(sctp_stream_id).is_some();
         let is_free = !self.is_held(sctp_stream_id) && !is_allocated;
 
         if is_free {
-            self.exhausted_parity = None;
+            if let Some(next) = self.next_auto_id.as_mut() {
+                if sctp_stream_id % 2 == *next % 2 && sctp_stream_id < *next {
+                    *next = sctp_stream_id;
+                }
+            }
+            if self.exhausted_parity == Some(sctp_stream_id % 2) {
+                self.exhausted_parity = None;
+            }
         }
     }
 
@@ -469,21 +497,28 @@ impl ChannelHandler {
     pub fn association_lost(&mut self) {
         self.closed_stream_ids.clear();
         self.exhausted_parity = None;
+        self.next_auto_id = None;
     }
 
     /// Remove a closed channel.
     pub fn remove_channel(&mut self, id: ChannelId, reset_pending: bool) {
-        let stream_id = self
-            .allocations
-            .iter()
-            .find(|a| a.id == id)
-            .and_then(|a| a.sctp_stream_id);
-
-        self.allocations.retain(|a| a.id != id);
-
-        let Some(stream_id) = stream_id else {
+        let Ok(idx) = self.alloc_index(id) else {
             return;
         };
+
+        // Keep `allocations` sorted by creation order (`ChannelId`) so binary
+        // search holds and pending negotiated IDs stay ahead of later automatic ones.
+        let removed = self.allocations.remove(idx);
+
+        let Some(stream_id) = removed.sctp_stream_id else {
+            self.unallocated.retain(|&c| c != id);
+            return;
+        };
+
+        self.by_stream_id.remove(&stream_id);
+        if removed.config.is_some() {
+            self.unopened.retain(|&c| c != id);
+        }
 
         if reset_pending {
             self.closed_stream_ids.push(stream_id);
@@ -491,6 +526,13 @@ impl ChannelHandler {
             // No reset holds the id back, it is free now.
             self.stream_id_released(stream_id);
         }
+    }
+
+    #[cfg(test)]
+    fn assign_stream_id_for_test(&mut self, idx: usize, sctp_stream_id: u16) {
+        let id = self.allocations[idx].id;
+        self.assign_stream_id(idx, sctp_stream_id);
+        self.unallocated.retain(|&c| c != id);
     }
 }
 
@@ -573,8 +615,8 @@ mod tests {
         let id0 = handler.new_channel(&Default::default());
         let _id1 = handler.new_channel(&Default::default());
         // Manually set stream IDs as do_allocations would.
-        handler.allocations[0].sctp_stream_id = Some(0);
-        handler.allocations[1].sctp_stream_id = Some(2);
+        handler.assign_stream_id_for_test(0, 0);
+        handler.assign_stream_id_for_test(1, 2);
 
         // Close channel 0 (stream ID 0) with its reset outstanding. It should be held.
         handler.remove_channel(id0, true);
@@ -731,7 +773,7 @@ mod tests {
         let mut handler = ChannelHandler::default();
 
         let id = handler.new_channel(&Default::default());
-        handler.allocations[0].sctp_stream_id = Some(0);
+        handler.assign_stream_id_for_test(0, 0);
         handler.remove_channel(id, true);
 
         // There is no timer that can release the id.
@@ -751,7 +793,7 @@ mod tests {
         let mut handler = ChannelHandler::default();
 
         let id0 = handler.new_channel(&Default::default());
-        handler.allocations[0].sctp_stream_id = Some(0);
+        handler.assign_stream_id_for_test(0, 0);
 
         // The stream never made it into the association, so no reset was started and
         // no completion will ever arrive. Holding the id would leak it forever.
@@ -764,7 +806,7 @@ mod tests {
         let mut handler = ChannelHandler::default();
 
         let id0 = handler.new_channel(&Default::default());
-        handler.allocations[0].sctp_stream_id = Some(0);
+        handler.assign_stream_id_for_test(0, 0);
         handler.remove_channel(id0, true);
         assert_eq!(handler.closed_stream_ids, vec![0]);
 
@@ -881,7 +923,7 @@ mod tests {
                 ..Default::default()
             };
             let open = handler.new_channel(&Default::default());
-            handler.allocations[0].sctp_stream_id = Some(0);
+            handler.assign_stream_id_for_test(0, 0);
             handler.new_channel(&Default::default());
             (handler, open)
         };
@@ -941,5 +983,57 @@ mod tests {
 
         assert_eq!(handler.stream_id_by_channel_id(negotiated), Some(4));
         assert_eq!(handler.stream_id_by_channel_id(waiting), None);
+    }
+
+    #[test]
+    fn remove_channel_preserves_negotiated_before_automatic_order() {
+        let now = Instant::now();
+        let mut sctp = RtcSctp::new(1200, crate::sctp::LOCAL_MAX_MESSAGE_SIZE);
+        sctp.init(true, now, None, None).unwrap();
+
+        let mut handler = ChannelHandler::default();
+        let a = handler.new_channel(&Default::default());
+        handler.assign_stream_id_for_test(0, 0);
+
+        let b = handler.new_channel(&ChannelConfig {
+            negotiated: Some(2),
+            ..Default::default()
+        });
+        let c = handler.new_channel(&Default::default());
+
+        // Closing A with its reset pending must not reorder C ahead of negotiated B.
+        handler.remove_channel(a, true);
+        handler.do_allocations(&sctp);
+
+        assert_eq!(handler.stream_id_by_channel_id(b), Some(2));
+        assert_eq!(handler.stream_id_by_channel_id(c), Some(4));
+        assert!(!handler.need_allocation());
+    }
+
+    #[test]
+    fn sequential_channel_opens_reuse_released_ids() {
+        let now = Instant::now();
+        let mut sctp = RtcSctp::new(1200, crate::sctp::LOCAL_MAX_MESSAGE_SIZE);
+        sctp.init(true, now, None, None).unwrap();
+
+        let mut handler = ChannelHandler::default();
+        let mut ids = Vec::with_capacity(500);
+        for i in 0..500u16 {
+            let cid = handler.new_channel(&Default::default());
+            handler.do_allocations(&sctp);
+            assert_eq!(handler.stream_id_by_channel_id(cid), Some(i * 2));
+            ids.push(cid);
+        }
+
+        // Releasing stream 2 lowers the cursor so the next automatic channel reuses 2.
+        handler.remove_channel(ids[1], false);
+        let reused = handler.new_channel(&Default::default());
+        handler.do_allocations(&sctp);
+        assert_eq!(handler.stream_id_by_channel_id(reused), Some(2));
+
+        // Next channel skips already-assigned 4..998 and takes 1000.
+        let next = handler.new_channel(&Default::default());
+        handler.do_allocations(&sctp);
+        assert_eq!(handler.stream_id_by_channel_id(next), Some(1000));
     }
 }
