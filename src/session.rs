@@ -455,6 +455,7 @@ impl Session {
         self.cached_probe_media = self.medias.iter().find_map(|media| {
             Self::probe_pt(media, &self.codec_config, None).map(|pt| (media.mid(), pt))
         });
+        self.streams.invalidate_probe_eligibility();
     }
 
     // A regular padding source needs feedback for its actual payload type;
