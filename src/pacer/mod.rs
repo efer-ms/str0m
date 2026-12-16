@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use crate::Reason;
 use crate::bwe_::ProbeClusterConfig;
-use crate::rtp_::{Bitrate, DataSize, MidRid, TwccClusterId};
+use crate::rtp_::{Bitrate, DataSize, MidRid, Ssrc, TwccClusterId};
 
 mod control;
 pub(crate) use control::PacerControl;
@@ -32,18 +32,8 @@ impl PacerImpl {
     }
 
     pub fn start_probe(&mut self, config: ProbeClusterConfig) {
-        match self {
-            PacerImpl::Null(_) => {
-                // NullPacer doesn't support probing
-            }
-            PacerImpl::LeakyBucket(v) => v.start_probe(config),
-        }
-    }
-
-    pub fn active_cluster(&self) -> Option<TwccClusterId> {
-        match self {
-            PacerImpl::Null(_) => None,
-            PacerImpl::LeakyBucket(v) => v.active_cluster(),
+        if let PacerImpl::LeakyBucket(v) = self {
+            v.start_probe(config);
         }
     }
 
@@ -53,87 +43,41 @@ impl PacerImpl {
             PacerImpl::LeakyBucket(v) => v.check_probe_complete(now),
         }
     }
-}
 
-impl Pacer for PacerImpl {
-    fn set_pacing_rate(&mut self, pacing_bitrate: Bitrate) {
-        match self {
-            PacerImpl::Null(v) => v.set_pacing_rate(pacing_bitrate),
-            PacerImpl::LeakyBucket(v) => v.set_pacing_rate(pacing_bitrate),
+    pub fn set_pacing_rate(&mut self, pacing_bitrate: Bitrate) {
+        if let PacerImpl::LeakyBucket(v) = self {
+            v.set_pacing_rate(pacing_bitrate);
         }
     }
 
-    fn set_padding_rate(&mut self, padding_bitrate: Bitrate) {
-        match self {
-            PacerImpl::Null(v) => v.set_padding_rate(padding_bitrate),
-            PacerImpl::LeakyBucket(v) => v.set_padding_rate(padding_bitrate),
+    pub fn set_padding_rate(&mut self, padding_bitrate: Bitrate) {
+        if let PacerImpl::LeakyBucket(v) = self {
+            v.set_padding_rate(padding_bitrate);
         }
     }
 
-    fn poll_timeout(&self) -> (Option<Instant>, Reason) {
+    pub fn poll_timeout(&self) -> (Option<Instant>, Reason) {
         match self {
             PacerImpl::Null(v) => v.poll_timeout(),
             PacerImpl::LeakyBucket(v) => v.poll_timeout(),
         }
     }
 
-    fn handle_timeout(
-        &mut self,
-        now: Instant,
-        iter: impl Iterator<Item = QueueState>,
-    ) -> Option<PaddingRequest> {
+    pub fn poll_queue(&mut self) -> Option<(Option<Ssrc>, MidRid, Option<TwccClusterId>)> {
         match self {
-            PacerImpl::Null(v) => v.handle_timeout(now, iter),
-            PacerImpl::LeakyBucket(v) => v.handle_timeout(now, iter),
+            PacerImpl::Null(v) => v
+                .poll_queue()
+                .map(|(ssrc, midrid)| (Some(ssrc), midrid, None)),
+            PacerImpl::LeakyBucket(v) => v.poll_queue_with_ssrc(),
         }
     }
 
-    fn poll_queue(&mut self) -> Option<(MidRid, Option<TwccClusterId>)> {
+    pub fn register_send(&mut self, now: Instant, packet_size: DataSize, from: MidRid) {
         match self {
-            PacerImpl::Null(v) => v.poll_queue(),
-            PacerImpl::LeakyBucket(v) => v.poll_queue(),
-        }
-    }
-
-    fn register_send(&mut self, now: Instant, packet_size: DataSize, from: MidRid) {
-        match self {
-            PacerImpl::Null(v) => v.register_send(now, packet_size, from),
+            PacerImpl::Null(v) => v.register_send(),
             PacerImpl::LeakyBucket(v) => v.register_send(now, packet_size, from),
         }
     }
-}
-
-/// A packet Pacer.
-///
-/// The pacer is responsible for ensuring correct pacing of packets onto the network at a given
-/// bitrate.
-pub trait Pacer {
-    /// Set the pacing bitrate. The pacing rate can be exceeded if required to drain excessively
-    /// long packet queues.
-    fn set_pacing_rate(&mut self, pacing_bitrate: Bitrate);
-
-    /// Set the padding bitrate to send when there's no media to send
-    fn set_padding_rate(&mut self, padding_bitrate: Bitrate);
-
-    /// Poll for a timeout.
-    fn poll_timeout(&self) -> (Option<Instant>, Reason);
-
-    /// Handle time moving forward, should be called periodically as indicated by [`Pacer::poll_timeout`].
-    fn handle_timeout(
-        &mut self,
-        now: Instant,
-        iter: impl Iterator<Item = QueueState>,
-    ) -> Option<PaddingRequest>;
-
-    /// Determines which mid to poll, if any.
-    ///
-    /// Returns the MidRid to poll and the probe cluster ID if this packet belongs to a probe.
-    fn poll_queue(&mut self) -> Option<(MidRid, Option<TwccClusterId>)>;
-
-    /// Register a packet having been sent.
-    ///
-    /// **MUST** be called each time [`Pacer::poll_queue`] produces a mid.
-    fn register_send(&mut self, now: Instant, packet_size: DataSize, from: MidRid);
 }
 
 /// The sub-reason for the [`Reason::Pacer`][crate::Reason::Pacer].

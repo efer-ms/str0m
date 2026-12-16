@@ -234,8 +234,7 @@ impl<'a> DirectApi<'a> {
         let exts = self.rtc.session.exts.cloned_with_type(kind.is_audio());
         let m = Media::from_direct_api(mid, next_index, kind, exts);
 
-        self.rtc.session.medias.push(m);
-        self.rtc.session.medias.last_mut().unwrap()
+        self.rtc.session.add_media(m)
     }
 
     /// Remove `Media`.
@@ -400,10 +399,12 @@ impl<'a> DirectApi<'a> {
         }
 
         // Reset the stream with the new SSRC and RTX
+        let map_key = stream.ssrc();
         stream.reset_ssrc(new_ssrc, new_rtx);
+        self.rtc.session.streams.schedule_sr(map_key);
 
         // Return a reference to the updated stream
-        Some(stream)
+        self.rtc.session.streams.stream_tx_by_midrid(midrid)
     }
 
     /// Send a Picture Loss Indication (PLI, PT=206 FMT=1) for a media stream,
