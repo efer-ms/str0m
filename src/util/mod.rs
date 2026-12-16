@@ -13,6 +13,9 @@ pub(crate) use time_tricks::{already_happened, epoch_to_beginning};
 mod average;
 pub(crate) use average::MovingAverage;
 
+mod schedule;
+pub(crate) use schedule::Schedule;
+
 pub(crate) trait Soonest {
     fn soonest(self, other: Self) -> Self;
 }
