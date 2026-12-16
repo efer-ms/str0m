@@ -1192,6 +1192,7 @@ impl StreamTx {
     }
 
     pub(crate) fn queue_state(&mut self, now: Instant) -> QueueState {
+        self.send_queue.handle_timeout(now);
         // The unpaced flag is set to a default value on first handle_timeout. The
         // default is to not pace audio. We unwrap default to "true" here to not
         // apply any pacing until we know what kind of content we are sending.

@@ -657,7 +657,11 @@ impl Session {
             }
         };
 
-        let mut stream = mapped.and_then(|(_, ssrc)| self.streams.stream_rx(&ssrc));
+        let (mut stream, mut pause_heap) =
+            match mapped.and_then(|(_, ssrc)| self.streams.stream_rx_for_rtp(&ssrc)) {
+                Some((s, h)) => (Some(s), Some(h)),
+                None => (None, None),
+            };
         let maybe_params = if header.ssrc.is_probe() {
             self.probe_payload_params.as_ref()
         } else {
@@ -767,8 +771,14 @@ impl Session {
         let (mid, ssrc) = mapped.unwrap();
 
         // Register reception in nack registers.
+        let had_pause = stream.paused_at().is_some();
         let receipt_outer =
             stream.update_register(now, &header, clock_rate, is_repair, seq_no, is_repair);
+        if !had_pause {
+            if let (Some(at), Some(heap)) = (stream.paused_at(), pause_heap.as_mut()) {
+                heap.push(std::cmp::Reverse((at, ssrc)));
+            }
+        }
 
         // RED-recovered packets (frame mode) are collected here and delivered after the
         // primary, filling single-packet losses from the next packet's redundancy.
@@ -1012,6 +1022,9 @@ impl Session {
                 };
                 stream.handle_rtcp(now, fb);
             } else {
+                if matches!(fb, RtcpFb::SrReq(_)) {
+                    self.streams.schedule_sr(fb.ssrc());
+                }
                 let Some(stream) = self.streams.stream_tx(&fb.ssrc()) else {
                     continue;
                 };
@@ -1391,11 +1404,11 @@ impl Session {
         self.medias.iter().any(|m| m.mid() == mid) || self.app.is_some_and(|app| app.mid == mid)
     }
 
-    fn regular_feedback_at(&self) -> Option<Instant> {
+    fn regular_feedback_at(&mut self) -> Option<Instant> {
         self.streams.regular_feedback_at(self.intervals)
     }
 
-    fn paused_at(&self) -> Option<Instant> {
+    fn paused_at(&mut self) -> Option<Instant> {
         self.streams.paused_at()
     }
 

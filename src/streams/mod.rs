@@ -1,4 +1,5 @@
-use std::collections::{HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::fmt::{self};
 use std::sync::Arc;
 use std::time::Duration;
@@ -36,6 +37,8 @@ pub(crate) struct StreamTimeoutConfig<'a> {
     pub(crate) codecs: &'a CodecConfig,
     pub(crate) intervals: RtcpReportIntervals,
 }
+
+pub(crate) type PauseHeap = BinaryHeap<Reverse<(Instant, Ssrc)>>;
 
 /// Packet of RTP data.
 ///
@@ -136,6 +139,19 @@ pub(crate) struct Streams {
     /// All outgoing encoded streams.
     streams_tx: HashMap<Ssrc, StreamTx>,
 
+    /// Min-heap of periodic SR (`is_tx = true`) and RR (`is_tx = false`) deadlines.
+    /// Removed streams and postponed deadlines are evicted lazily on peek/pop.
+    feedback_heap: BinaryHeap<Reverse<(Instant, Ssrc, bool)>>,
+
+    /// Min-heap of receive-stream pause-check deadlines (lazy eviction on peek/pop).
+    pause_heap: PauseHeap,
+
+    /// Newly created `StreamTx` SSRCs that still need `on_first_timeout`.
+    uninitialized_tx: Vec<Ssrc>,
+
+    /// Conservative flag: `true` if any `StreamRx` might have a pending keyframe/REMB request.
+    has_rx_requests: bool,
+
     /// Non-media padding source. Its sequence counter survives media changes.
     probe_tx: StreamTx,
     probe_media: Option<(Mid, Pt)>,
@@ -178,6 +194,10 @@ impl Streams {
             rx_lookup: Default::default(),
             last_rx_lookup_cleanup: already_happened(),
             streams_tx: Default::default(),
+            feedback_heap: BinaryHeap::new(),
+            pause_heap: BinaryHeap::new(),
+            uninitialized_tx: Vec::new(),
+            has_rx_requests: false,
             probe_tx: StreamTx::new_probe(mtu_warn),
             probe_media: None,
             default_ssrc_tx: 0.into(), // this will be changed
@@ -306,15 +326,22 @@ impl Streams {
         midrid: MidRid,
         suppress_nack: bool,
     ) -> &mut StreamRx {
-        let stream = self
-            .streams_rx
-            .entry(ssrc)
-            .or_insert_with(|| StreamRx::new(ssrc, midrid, suppress_nack, self.pause_threshold));
+        let mut inserted = false;
+        let stream = self.streams_rx.entry(ssrc).or_insert_with(|| {
+            inserted = true;
+            StreamRx::new(ssrc, midrid, suppress_nack, self.pause_threshold)
+        });
+
+        if inserted && !ssrc.is_probe() {
+            self.feedback_heap
+                .push(Reverse((already_happened(), ssrc, false)));
+        }
 
         if let Some(rtx) = rtx {
             stream.maybe_reset_rtx(rtx);
         }
 
+        self.has_rx_requests = true;
         stream
     }
 
@@ -333,9 +360,20 @@ impl Streams {
         rtx: Option<Ssrc>,
         midrid: MidRid,
     ) -> &mut StreamTx {
-        self.streams_tx
-            .entry(ssrc)
-            .or_insert_with(|| StreamTx::new(ssrc, rtx, midrid, self.enable_stats, self.mtu_warn))
+        let mut inserted = false;
+        let stream = self.streams_tx.entry(ssrc).or_insert_with(|| {
+            inserted = true;
+            StreamTx::new(ssrc, rtx, midrid, self.enable_stats, self.mtu_warn)
+        });
+        if inserted {
+            self.uninitialized_tx.push(ssrc);
+        }
+        stream
+    }
+
+    pub(crate) fn schedule_sr(&mut self, ssrc: Ssrc) {
+        self.feedback_heap
+            .push(Reverse((already_happened(), ssrc, true)));
     }
 
     pub fn remove_stream_tx(&mut self, ssrc: Ssrc) -> bool {
@@ -356,7 +394,17 @@ impl Streams {
     }
 
     pub fn stream_rx(&mut self, ssrc: &Ssrc) -> Option<&mut StreamRx> {
-        self.streams_rx.get_mut(ssrc)
+        let stream = self.streams_rx.get_mut(ssrc)?;
+        self.has_rx_requests = true;
+        Some(stream)
+    }
+
+    pub(crate) fn stream_rx_for_rtp(
+        &mut self,
+        ssrc: &Ssrc,
+    ) -> Option<(&mut StreamRx, &mut PauseHeap)> {
+        let stream = self.streams_rx.get_mut(ssrc)?;
+        Some((stream, &mut self.pause_heap))
     }
 
     pub fn stream_tx(&mut self, ssrc: &Ssrc) -> Option<&mut StreamTx> {
@@ -396,32 +444,61 @@ impl Streams {
         None
     }
 
-    pub(crate) fn regular_feedback_at(&self, i: RtcpReportIntervals) -> Option<Instant> {
-        let r = self
-            .streams_rx
-            .values()
-            .filter(|s| !s.ssrc().is_probe())
-            .map(|s| s.receiver_report_at(i));
-        let s = self.streams_tx.values().map(|s| s.sender_report_at(i));
-        r.chain(s).min()
+    pub(crate) fn regular_feedback_at(&mut self, i: RtcpReportIntervals) -> Option<Instant> {
+        while let Some(&Reverse((at, ssrc, is_tx))) = self.feedback_heap.peek() {
+            let actual = if is_tx {
+                self.streams_tx.get(&ssrc).map(|s| s.sender_report_at(i))
+            } else if !ssrc.is_probe() {
+                self.streams_rx.get(&ssrc).map(|s| s.receiver_report_at(i))
+            } else {
+                None
+            };
+            match actual {
+                Some(t) if t == at => return Some(at),
+                Some(t) => {
+                    self.feedback_heap.pop();
+                    self.feedback_heap.push(Reverse((t, ssrc, is_tx)));
+                }
+                None => {
+                    self.feedback_heap.pop();
+                }
+            }
+        }
+        None
     }
 
-    pub(crate) fn paused_at(&self) -> Option<Instant> {
-        self.streams_rx.values().find_map(|s| s.paused_at())
+    pub(crate) fn paused_at(&mut self) -> Option<Instant> {
+        while let Some(&Reverse((at, ssrc))) = self.pause_heap.peek() {
+            match self.streams_rx.get(&ssrc).and_then(|s| s.paused_at()) {
+                Some(actual) if actual == at => return Some(at),
+                Some(actual) => {
+                    self.pause_heap.pop();
+                    self.pause_heap.push(Reverse((actual, ssrc)));
+                }
+                None => {
+                    self.pause_heap.pop();
+                }
+            }
+        }
+        None
     }
 
     pub(crate) fn send_stream(&self) -> Option<Instant> {
-        if self.streams_tx.values().any(|s| s.need_timeout()) {
+        if !self.uninitialized_tx.is_empty() || self.streams_tx.values().any(|s| s.need_timeout()) {
             Some(already_happened())
         } else {
             None
         }
     }
 
-    pub(crate) fn pending_request(&self) -> Option<Instant> {
+    pub(crate) fn pending_request(&mut self) -> Option<Instant> {
+        if !self.has_rx_requests {
+            return None;
+        }
         if self.streams_rx.values().any(|s| s.has_pending_request()) {
             Some(already_happened())
         } else {
+            self.has_rx_requests = false;
             None
         }
     }
@@ -437,50 +514,119 @@ impl Streams {
     ) {
         let StreamTimeoutConfig { codecs, intervals } = config;
 
-        self.mids_to_report.clear(); // Clear for checking StreamRx.
-        for stream in self.streams_rx.values() {
-            if stream.need_rr(now, intervals) {
-                self.mids_to_report.push(stream.mid());
+        // Pop only due SR/RR timers from the binary heap.
+        let mut rx_mids_due = false;
+        let mut tx_mids_due = false;
+        self.mids_to_report.clear();
+        let mut tx_mids: Vec<Mid> = Vec::new();
+        while let Some(&Reverse((at, ssrc, is_tx))) = self.feedback_heap.peek() {
+            if at > now {
+                break;
+            }
+            self.feedback_heap.pop();
+            if is_tx {
+                let Some(stream) = self.streams_tx.get(&ssrc) else {
+                    continue;
+                };
+                if !stream.need_sr(now, intervals) {
+                    self.feedback_heap.push(Reverse((
+                        stream.sender_report_at(intervals),
+                        ssrc,
+                        true,
+                    )));
+                    continue;
+                }
+                tx_mids_due = true;
+                let mid = stream.mid();
+                if !tx_mids.contains(&mid) {
+                    tx_mids.push(mid);
+                }
+            } else if !ssrc.is_probe() {
+                let Some(stream) = self.streams_rx.get(&ssrc) else {
+                    continue;
+                };
+                if !stream.need_rr(now, intervals) {
+                    self.feedback_heap.push(Reverse((
+                        stream.receiver_report_at(intervals),
+                        ssrc,
+                        false,
+                    )));
+                    continue;
+                }
+                rx_mids_due = true;
+                let mid = stream.mid();
+                if !self.mids_to_report.contains(&mid) {
+                    self.mids_to_report.push(mid);
+                }
             }
         }
 
-        for stream in self.streams_rx.values_mut() {
-            stream.maybe_create_keyframe_request(sender_ssrc, feedback);
-            stream.maybe_create_remb_request(sender_ssrc, feedback);
-
-            // All StreamRx belonging to the same Mid are reported together.
-            if self.mids_to_report.contains(&stream.mid()) {
-                stream.create_rr_and_update(now, sender_ssrc, feedback);
+        if rx_mids_due || do_nack || self.has_rx_requests {
+            for (&ssrc, stream) in &mut self.streams_rx {
+                if self.has_rx_requests {
+                    stream.maybe_create_keyframe_request(sender_ssrc, feedback);
+                    stream.maybe_create_remb_request(sender_ssrc, feedback);
+                }
+                if rx_mids_due && self.mids_to_report.contains(&stream.mid()) {
+                    stream.create_rr_and_update(now, sender_ssrc, feedback);
+                    if !ssrc.is_probe() {
+                        self.feedback_heap.push(Reverse((
+                            stream.receiver_report_at(intervals),
+                            ssrc,
+                            false,
+                        )));
+                    }
+                }
+                if do_nack {
+                    stream.maybe_create_nack(now, sender_ssrc, feedback);
+                }
             }
-
-            if do_nack {
-                stream.maybe_create_nack(now, sender_ssrc, feedback);
-            }
-
-            stream.handle_timeout(now);
+            self.has_rx_requests = false;
         }
 
-        self.mids_to_report.clear(); // start over for StreamTx.
-        for stream in self.streams_tx.values() {
-            if stream.need_sr(now, intervals) {
-                self.mids_to_report.push(stream.mid());
+        // Pop only due pause-check timers from the binary heap.
+        while let Some(&Reverse((at, ssrc))) = self.pause_heap.peek() {
+            if at > now {
+                break;
+            }
+            self.pause_heap.pop();
+            let Some(stream) = self.streams_rx.get_mut(&ssrc) else {
+                continue;
+            };
+            match stream.paused_at() {
+                Some(actual) if actual > now => {
+                    self.pause_heap.push(Reverse((actual, ssrc)));
+                }
+                Some(_) => {
+                    stream.handle_timeout(now);
+                }
+                None => {}
             }
         }
 
-        for stream in self.streams_tx.values_mut() {
-            let mid = stream.mid();
-
-            // All StreamTx belonging to the same Mid are reported together.
-            if self.mids_to_report.contains(&mid) {
-                stream.create_sr_and_update(now, feedback);
+        if tx_mids_due {
+            for (&ssrc, stream) in &mut self.streams_tx {
+                if tx_mids.contains(&stream.mid()) {
+                    stream.create_sr_and_update(now, feedback);
+                    self.feedback_heap.push(Reverse((
+                        stream.sender_report_at(intervals),
+                        ssrc,
+                        true,
+                    )));
+                }
             }
+        }
 
-            // Finding the first (main) PT that also has RTX for the Media is expensive,
-            // this closure is run only when needed.
-            // The unwrap is okay because we cannot have StreamTx with a Mid without the corresponding Media.
-            let get_media = move || (medias.iter().find(|m| m.mid() == mid).unwrap(), codecs);
-
-            stream.handle_timeout(now, get_media);
+        // First-timeout initialization for newly declared TX streams (runs after SR check,
+        // matching original ordering so the first SR fires on the following timeout).
+        for ssrc in self.uninitialized_tx.drain(..) {
+            if let Some(stream) = self.streams_tx.get_mut(&ssrc) {
+                let mid = stream.mid();
+                let get_media = move || (medias.iter().find(|m| m.mid() == mid).unwrap(), codecs);
+                stream.handle_timeout(now, get_media);
+                self.feedback_heap
+                    .push(Reverse((stream.sender_report_at(intervals), ssrc, true)));
+            }
         }
 
         if now > self.rx_lookup_at() {
@@ -676,7 +822,9 @@ impl Streams {
     }
 
     pub(crate) fn stream_rx_by_midrid(&mut self, midrid: MidRid) -> Option<&mut StreamRx> {
-        self.streams_rx.values_mut().find(|s| s.is_midrid(midrid))
+        let stream = self.streams_rx.values_mut().find(|s| s.is_midrid(midrid))?;
+        self.has_rx_requests = true;
+        Some(stream)
     }
 
     pub(crate) fn remove_streams_by_mid(&mut self, mid: Mid) {
@@ -724,9 +872,17 @@ impl Streams {
         if did_change {
             // Unwrap is OK, see above.
             let to_change = self.streams_rx.remove(&ssrc_from).unwrap();
+            let paused_at = to_change.paused_at();
 
             // Reinsert under new SSRC key.
             self.streams_rx.insert(ssrc_to, to_change);
+            if !ssrc_to.is_probe() {
+                self.feedback_heap
+                    .push(Reverse((already_happened(), ssrc_to, false)));
+            }
+            if let Some(at) = paused_at {
+                self.pause_heap.push(Reverse((at, ssrc_to)));
+            }
 
             // Remove previous mappings for the SSRC
             self.rx_lookup
