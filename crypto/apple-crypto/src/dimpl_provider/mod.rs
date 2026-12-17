@@ -13,6 +13,8 @@ mod sign;
 
 use dimpl::crypto::{CryptoProvider, SecureRandom};
 
+use crate::platform_crypto;
+
 /// Get the Apple CryptoKit based crypto provider for dimpl.
 pub fn default_provider() -> CryptoProvider {
     CryptoProvider {
@@ -32,7 +34,7 @@ pub(crate) struct AppleSecureRandom;
 
 impl SecureRandom for AppleSecureRandom {
     fn fill(&self, buf: &mut [u8]) -> Result<(), dimpl::CryptoError> {
-        crate::platform_crypto::random(buf)
+        platform_crypto::random(buf)
             .map_err(|_| dimpl::CryptoError::OperationFailed(dimpl::CryptoOperation::FillRandom))
     }
 }

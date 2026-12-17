@@ -5,11 +5,11 @@ use dimpl::{CryptoError, CryptoOperation};
 
 use dimpl::crypto::{ActiveKeyExchange, NamedGroup, SupportedKxGroup};
 
-use crate::platform_crypto::{self, EcCurve, EcKey, EcKeyPurpose, HybridKeyExchange};
+use crate::platform_crypto;
 
-/// ECDHE key exchange implementation using CryptoKit.
+/// platform_crypto::EcDHE key exchange implementation using CryptoKit.
 struct EcdhKeyExchange {
-    private_key: EcKey,
+    private_key: platform_crypto::EcKey,
     public_key_bytes: Buf,
     group: NamedGroup,
 }
@@ -35,12 +35,12 @@ impl std::fmt::Debug for EcdhKeyExchange {
 impl EcdhKeyExchange {
     fn new(group: NamedGroup, mut buf: Buf) -> Result<Self, CryptoError> {
         let curve = match group {
-            NamedGroup::Secp256r1 => EcCurve::P256,
-            NamedGroup::Secp384r1 => EcCurve::P384,
+            NamedGroup::Secp256r1 => platform_crypto::EcCurve::P256,
+            NamedGroup::Secp384r1 => platform_crypto::EcCurve::P384,
             _ => return Err(CryptoError::UnsupportedKeyExchangeGroup(group)),
         };
 
-        let private_key = EcKey::generate(curve, EcKeyPurpose::Agreement)
+        let private_key = platform_crypto::EcKey::generate(curve, platform_crypto::EcKeyPurpose::Agreement)
             .map_err(|_| CryptoError::OperationFailed(CryptoOperation::GenerateEphemeralKey))?;
         let mut public = [0; 97];
         let public = private_key
@@ -120,11 +120,11 @@ impl SupportedKxGroup for X25519MlKem768 {
     }
 
     fn start_exchange(&self, mut buf: Buf) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
-        if !HybridKeyExchange::is_available() {
+        if !platform_crypto::HybridKeyExchange::is_available() {
             return Err(CryptoError::UnsupportedKeyExchangeGroup(self.name()));
         }
         let mut public_key = [0; platform_crypto::HYBRID_CLIENT_SHARE_LEN];
-        let key = HybridKeyExchange::new(&mut public_key)
+        let key = platform_crypto::HybridKeyExchange::new(&mut public_key)
             .map_err(|_| CryptoError::OperationFailed(CryptoOperation::GenerateEphemeralKey))?;
         buf.clear();
         buf.extend_from_slice(&public_key);
@@ -140,12 +140,12 @@ impl SupportedKxGroup for X25519MlKem768 {
         public_key: &mut Buf,
         shared_secret: &mut Buf,
     ) -> Result<(), CryptoError> {
-        if !HybridKeyExchange::is_available() {
+        if !platform_crypto::HybridKeyExchange::is_available() {
             return Err(CryptoError::UnsupportedKeyExchangeGroup(self.name()));
         }
         let mut share = [0; platform_crypto::HYBRID_SERVER_SHARE_LEN];
         let mut secret = zeroize::Zeroizing::new([0; platform_crypto::HYBRID_SECRET_LEN]);
-        HybridKeyExchange::encapsulate(peer_pub, &mut share, &mut secret)
+        platform_crypto::HybridKeyExchange::encapsulate(peer_pub, &mut share, &mut secret)
             .map_err(|_| CryptoError::InvalidPublicKey(self.name()))?;
         public_key.clear();
         public_key.extend_from_slice(&share);
@@ -156,7 +156,7 @@ impl SupportedKxGroup for X25519MlKem768 {
 }
 
 struct ActiveHybridKeyExchange {
-    key: HybridKeyExchange,
+    key: platform_crypto::HybridKeyExchange,
     public_key: Buf,
 }
 
@@ -193,7 +193,7 @@ static KX_GROUP_P256: P256 = P256;
 static KX_GROUP_P384: P384 = P384;
 
 pub(super) fn kx_groups() -> &'static [&'static dyn SupportedKxGroup] {
-    if !HybridKeyExchange::is_available() {
+    if !platform_crypto::HybridKeyExchange::is_available() {
         return CLASSICAL_KX_GROUPS;
     }
     ALL_KX_GROUPS
@@ -265,7 +265,7 @@ mod tests {
 
     #[test]
     fn malformed_hybrid_shares_preserve_outputs() {
-        if !HybridKeyExchange::is_available() {
+        if !platform_crypto::HybridKeyExchange::is_available() {
             return;
         }
         for len in [

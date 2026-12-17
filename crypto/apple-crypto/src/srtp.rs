@@ -42,7 +42,7 @@ impl Aes128CmSha1_80Cipher for AppleCryptoAes128CmSha1_80Cipher {
 // AEAD-AES-128-GCM Cipher
 
 struct AppleCryptoAeadAes128GcmCipher {
-    key: crate::platform_crypto::AesGcm,
+    key: platform_crypto::AesGcm,
 }
 
 impl std::fmt::Debug for AppleCryptoAeadAes128GcmCipher {
@@ -80,7 +80,7 @@ impl AeadAes128GcmCipher for AppleCryptoAeadAes128GcmCipher {
 // AEAD-AES-256-GCM Cipher
 
 struct AppleCryptoAeadAes256GcmCipher {
-    key: crate::platform_crypto::AesGcm,
+    key: platform_crypto::AesGcm,
 }
 
 impl std::fmt::Debug for AppleCryptoAeadAes256GcmCipher {
@@ -116,7 +116,7 @@ impl AeadAes256GcmCipher for AppleCryptoAeadAes256GcmCipher {
 }
 
 fn aes_gcm_encrypt(
-    key: &crate::platform_crypto::AesGcm,
+    key: &platform_crypto::AesGcm,
     iv: &[u8],
     input: &[u8],
     aad: &[u8],
@@ -134,7 +134,7 @@ fn aes_gcm_encrypt(
 }
 
 fn aes_gcm_decrypt(
-    key: &crate::platform_crypto::AesGcm,
+    key: &platform_crypto::AesGcm,
     iv: &[u8],
     aads: &[&[u8]],
     input: &[u8],
@@ -172,7 +172,7 @@ impl std::fmt::Debug for AppleCryptoSupportedAeadAes128Gcm {
 impl SupportedAeadAes128Gcm for AppleCryptoSupportedAeadAes128Gcm {
     fn create_cipher(&self, key: [u8; 16], _encrypt: bool) -> Box<dyn AeadAes128GcmCipher> {
         Box::new(AppleCryptoAeadAes128GcmCipher {
-            key: crate::platform_crypto::AesGcm::new(&key).expect("valid AES-128 key"),
+            key: platform_crypto::AesGcm::new(&key).expect("valid AES-128 key"),
         })
     }
 }
@@ -188,7 +188,7 @@ impl std::fmt::Debug for AppleCryptoSupportedAeadAes256Gcm {
 impl SupportedAeadAes256Gcm for AppleCryptoSupportedAeadAes256Gcm {
     fn create_cipher(&self, key: [u8; 32], _encrypt: bool) -> Box<dyn AeadAes256GcmCipher> {
         Box::new(AppleCryptoAeadAes256GcmCipher {
-            key: crate::platform_crypto::AesGcm::new(&key).expect("valid AES-256 key"),
+            key: platform_crypto::AesGcm::new(&key).expect("valid AES-256 key"),
         })
     }
 }
@@ -492,7 +492,7 @@ mod test {
         let expected_tag = hex_to_vec("5bc94fbc3221a5db94fae95ae7121a47");
 
         let mut cipher = AppleCryptoAeadAes128GcmCipher {
-            key: crate::platform_crypto::AesGcm::new(&key).unwrap(),
+            key: platform_crypto::AesGcm::new(&key).unwrap(),
         };
         let mut output = vec![0u8; plaintext.len() + 16];
         cipher
@@ -535,7 +535,7 @@ mod test {
         input.extend_from_slice(&tag);
 
         let mut cipher = AppleCryptoAeadAes128GcmCipher {
-            key: crate::platform_crypto::AesGcm::new(&key).unwrap(),
+            key: platform_crypto::AesGcm::new(&key).unwrap(),
         };
         let mut output = vec![0u8; ciphertext.len()];
         let len = cipher
@@ -569,7 +569,7 @@ mod test {
         input.extend_from_slice(&bad_tag);
 
         let mut cipher = AppleCryptoAeadAes128GcmCipher {
-            key: crate::platform_crypto::AesGcm::new(&key).unwrap(),
+            key: platform_crypto::AesGcm::new(&key).unwrap(),
         };
         let mut output = vec![0u8; ciphertext.len()];
         let result = cipher.decrypt(&iv.try_into().unwrap(), &[&aad], &input, &mut output);
@@ -606,7 +606,7 @@ mod test {
         let expected_tag = hex_to_vec("76fc6ece0f4e1768cddf8853bb2d551b");
 
         let mut cipher = AppleCryptoAeadAes256GcmCipher {
-            key: crate::platform_crypto::AesGcm::new(&key).unwrap(),
+            key: platform_crypto::AesGcm::new(&key).unwrap(),
         };
         let mut output = vec![0u8; plaintext.len() + 16];
         cipher
@@ -652,7 +652,7 @@ mod test {
         input.extend_from_slice(&tag);
 
         let mut cipher = AppleCryptoAeadAes256GcmCipher {
-            key: crate::platform_crypto::AesGcm::new(&key).unwrap(),
+            key: platform_crypto::AesGcm::new(&key).unwrap(),
         };
         let mut output = vec![0u8; ciphertext.len()];
         let len = cipher

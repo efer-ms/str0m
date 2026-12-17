@@ -7,11 +7,11 @@ use dimpl::{CryptoError, CryptoOperation};
 use spki::ObjectIdentifier;
 use x509_cert::Certificate as X509Certificate;
 
-use crate::platform_crypto::{self, EcCurve, EcHash, EcKey};
+use crate::platform_crypto;
 
 struct EcdsaSigningKey {
-    key: EcKey,
-    curve: EcCurve,
+    key: platform_crypto::EcKey,
+    curve: platform_crypto::EcCurve,
 }
 
 impl std::fmt::Debug for EcdsaSigningKey {
@@ -37,8 +37,8 @@ impl SigningKeyTrait for EcdsaSigningKey {
             });
         }
         let hash = match hash_alg {
-            HashAlgorithm::SHA256 => EcHash::Sha256,
-            HashAlgorithm::SHA384 => EcHash::Sha384,
+            HashAlgorithm::SHA256 => platform_crypto::EcHash::Sha256,
+            HashAlgorithm::SHA384 => platform_crypto::EcHash::Sha384,
             _ => unreachable!("signing policy only permits SHA-256 or SHA-384"),
         };
         let mut signature = [0; 104];
@@ -57,16 +57,16 @@ impl SigningKeyTrait for EcdsaSigningKey {
 
     fn hash_algorithm(&self) -> HashAlgorithm {
         match self.curve {
-            EcCurve::P256 => HashAlgorithm::SHA256,
-            EcCurve::P384 => HashAlgorithm::SHA384,
+            platform_crypto::EcCurve::P256 => HashAlgorithm::SHA256,
+            platform_crypto::EcCurve::P384 => HashAlgorithm::SHA384,
         }
     }
 
     fn supported_hash_algorithms(&self) -> &[HashAlgorithm] {
         // Keep the provider's existing curve/hash signing policy.
         match self.curve {
-            EcCurve::P256 => &[HashAlgorithm::SHA256],
-            EcCurve::P384 => &[HashAlgorithm::SHA384],
+            platform_crypto::EcCurve::P256 => &[HashAlgorithm::SHA256],
+            platform_crypto::EcCurve::P384 => &[HashAlgorithm::SHA384],
         }
     }
 }
@@ -89,7 +89,7 @@ impl KeyProvider for AppleCryptoKeyProvider {
     }
 }
 
-fn load_ec_key(key_der: &[u8]) -> Result<(EcCurve, EcKey), ()> {
+fn load_ec_key(key_der: &[u8]) -> Result<(platform_crypto::EcCurve, platform_crypto::EcKey), ()> {
     let pkcs8 = pkcs8::PrivateKeyInfoRef::from_der(key_der).ok();
     let (sec1_der, outer_curve) = if let Some(info) = &pkcs8 {
         if info.algorithm.oid != OID_EC_PUBLIC_KEY {
@@ -115,16 +115,16 @@ fn load_ec_key(key_der: &[u8]) -> Result<(EcCurve, EcKey), ()> {
     }
 
     let curve = match outer_curve.or(inner_curve) {
-        Some(OID_P256) => EcCurve::P256,
-        Some(OID_P384) => EcCurve::P384,
+        Some(OID_P256) => platform_crypto::EcCurve::P256,
+        Some(OID_P384) => platform_crypto::EcCurve::P384,
         Some(_) => return Err(()),
         None => match ec_key.private_key.len() {
-            32 => EcCurve::P256,
-            48 => EcCurve::P384,
+            32 => platform_crypto::EcCurve::P256,
+            48 => platform_crypto::EcCurve::P384,
             _ => return Err(()),
         },
     };
-    let key = EcKey::import(curve, ec_key.private_key).map_err(|_| ())?;
+    let key = platform_crypto::EcKey::import(curve, ec_key.private_key).map_err(|_| ())?;
     if let Some(public) = ec_key.public_key {
         let mut derived_public = [0; 97];
         if public != key.public_key(&mut derived_public).map_err(|_| ())? {
@@ -164,13 +164,13 @@ impl SignatureVerifier for AppleCryptoSignatureVerifier {
             .as_bytes()
             .ok_or(CryptoError::InvalidSubjectPublicKey)?;
         let (curve, group) = match public.len() {
-            65 => (EcCurve::P256, dimpl::NamedGroup::Secp256r1),
-            97 => (EcCurve::P384, dimpl::NamedGroup::Secp384r1),
+            65 => (platform_crypto::EcCurve::P256, dimpl::NamedGroup::Secp256r1),
+            97 => (platform_crypto::EcCurve::P384, dimpl::NamedGroup::Secp384r1),
             _ => return Err(CryptoError::InvalidSubjectPublicKey),
         };
         let hash = match hash_alg {
-            HashAlgorithm::SHA256 => EcHash::Sha256,
-            HashAlgorithm::SHA384 => EcHash::Sha384,
+            HashAlgorithm::SHA256 => platform_crypto::EcHash::Sha256,
+            HashAlgorithm::SHA384 => platform_crypto::EcHash::Sha384,
             _ => {
                 return Err(CryptoError::UnsupportedSignaturePair {
                     signature: sig_alg,
@@ -196,17 +196,18 @@ pub(super) static SIGNATURE_VERIFIER: AppleCryptoSignatureVerifier = AppleCrypto
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::platform_crypto::EcKeyPurpose;
+    use crate::cert;
+
+use super::*;
     use der::Encode;
 
     #[test]
     fn loads_sec1_pkcs8_and_pem_for_both_curves() {
         for (curve, oid, hash) in [
-            (EcCurve::P256, OID_P256, HashAlgorithm::SHA256),
-            (EcCurve::P384, OID_P384, HashAlgorithm::SHA384),
+            (platform_crypto::EcCurve::P256, OID_P256, HashAlgorithm::SHA256),
+            (platform_crypto::EcCurve::P384, OID_P384, HashAlgorithm::SHA384),
         ] {
-            let original = EcKey::generate(curve, EcKeyPurpose::Signing).unwrap();
+            let original = platform_crypto::EcKey::generate(curve, platform_crypto::EcKeyPurpose::Signing).unwrap();
             let mut scalar_buffer = zeroize::Zeroizing::new([0; 48]);
             let scalar = original.private_scalar(scalar_buffer.as_mut()).unwrap();
             let mut public_buffer = [0; 97];
@@ -240,8 +241,8 @@ mod tests {
                     platform_crypto::ec_verify(
                         curve,
                         match hash {
-                            HashAlgorithm::SHA256 => EcHash::Sha256,
-                            HashAlgorithm::SHA384 => EcHash::Sha384,
+                            HashAlgorithm::SHA256 => platform_crypto::EcHash::Sha256,
+                            HashAlgorithm::SHA384 => platform_crypto::EcHash::Sha384,
                             _ => unreachable!(),
                         },
                         public,
@@ -278,14 +279,14 @@ mod tests {
             KEY_PROVIDER.load_private_key(b"-----BEGIN PRIVATE KEY-----\ninvalid"),
             Err(CryptoError::InvalidPrivateKey)
         ));
-        for (curve, oid) in [(EcCurve::P256, OID_P256), (EcCurve::P384, OID_P384)] {
-            let key = EcKey::generate(curve, EcKeyPurpose::Signing).unwrap();
+        for (curve, oid) in [(platform_crypto::EcCurve::P256, OID_P256), (platform_crypto::EcCurve::P384, OID_P384)] {
+            let key = platform_crypto::EcKey::generate(curve, platform_crypto::EcKeyPurpose::Signing).unwrap();
             let mut scalar_buffer = zeroize::Zeroizing::new([0; 48]);
             let scalar = key.private_scalar(scalar_buffer.as_mut()).unwrap();
             let mut public_buffer = [0; 97];
             let public = key.public_key(&mut public_buffer).unwrap();
             let mut other_public_buffer = [0; 97];
-            let other_public = EcKey::generate(curve, EcKeyPurpose::Signing)
+            let other_public = platform_crypto::EcKey::generate(curve, platform_crypto::EcKeyPurpose::Signing)
                 .unwrap()
                 .public_key(&mut other_public_buffer)
                 .unwrap();
@@ -330,7 +331,7 @@ mod tests {
 
     #[test]
     fn rejects_conflicting_or_unsupported_curve_metadata() {
-        let key = EcKey::generate(EcCurve::P256, EcKeyPurpose::Signing).unwrap();
+        let key = platform_crypto::EcKey::generate(platform_crypto::EcCurve::P256, platform_crypto::EcKeyPurpose::Signing).unwrap();
         let mut scalar_buffer = zeroize::Zeroizing::new([0; 32]);
         let scalar = key.private_scalar(scalar_buffer.as_mut()).unwrap();
         let mut public_buffer = [0; 97];
@@ -366,22 +367,22 @@ mod tests {
 
     #[test]
     fn verification_maps_invalid_keys_and_signatures() {
-        let key = EcKey::generate(EcCurve::P256, EcKeyPurpose::Signing).unwrap();
+        let key = platform_crypto::EcKey::generate(platform_crypto::EcCurve::P256, platform_crypto::EcKeyPurpose::Signing).unwrap();
         let mut public_buffer = [0; 97];
         let public = key.public_key(&mut public_buffer).unwrap();
         for hash in [HashAlgorithm::SHA256, HashAlgorithm::SHA384] {
             let ec_hash = if hash == HashAlgorithm::SHA256 {
-                EcHash::Sha256
+                platform_crypto::EcHash::Sha256
             } else {
-                EcHash::Sha384
+                platform_crypto::EcHash::Sha384
             };
             let mut signature_buffer = [0; 104];
             let signature = key
                 .sign(ec_hash, b"message", &mut signature_buffer)
                 .unwrap();
-            let cert = crate::cert::build_self_signed_certificate("test", [1; 16], public, |tbs| {
+            let cert = cert::build_self_signed_certificate("test", [1; 16], public, |tbs| {
                 Ok(key
-                    .sign(EcHash::Sha256, tbs, &mut [0; 72])
+                    .sign(platform_crypto::EcHash::Sha256, tbs, &mut [0; 72])
                     .unwrap()
                     .to_vec())
             })
@@ -414,9 +415,9 @@ mod tests {
             let mut off_curve = [0; 65];
             off_curve[0] = 4;
             let invalid_cert =
-                crate::cert::build_self_signed_certificate("test", [1; 16], &off_curve, |tbs| {
+                cert::build_self_signed_certificate("test", [1; 16], &off_curve, |tbs| {
                     Ok(key
-                        .sign(EcHash::Sha256, tbs, &mut [0; 72])
+                        .sign(platform_crypto::EcHash::Sha256, tbs, &mut [0; 72])
                         .unwrap()
                         .to_vec())
                 })

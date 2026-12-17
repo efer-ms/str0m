@@ -18,11 +18,11 @@ impl HashProvider for AppleHashProvider {
 
 pub(super) static HASH_PROVIDER: AppleHashProvider = AppleHashProvider;
 
-struct AppleHashContext<const N: usize>(crate::platform_crypto::Hash<N>);
+struct AppleHashContext<const N: usize>(platform_crypto::Hash<N>);
 
 impl<const N: usize> AppleHashContext<N> {
     fn new() -> Self {
-        Self(crate::platform_crypto::Hash::new())
+        Self(platform_crypto::Hash::new())
     }
 }
 

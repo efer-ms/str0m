@@ -8,12 +8,14 @@ use str0m_proto::crypto::DtlsVersion;
 use str0m_proto::crypto::dtls::ProtocolVersion;
 use str0m_proto::crypto::dtls::{DtlsCert, DtlsImplError, DtlsInstance, DtlsOutput, DtlsProvider};
 
-use crate::platform_crypto::{EcCurve, EcHash, EcKey, EcKeyPurpose};
+use crate::cert;
+use crate::dimpl_provider;
+use crate::platform_crypto;
 
 // Certificate Generation
 
 fn generate_certificate_impl() -> Result<DtlsCert, CryptoError> {
-    let private_key = EcKey::generate(EcCurve::P256, EcKeyPurpose::Signing)
+    let private_key = platform_crypto::EcKey::generate(platform_crypto::EcCurve::P256, platform_crypto::EcKeyPurpose::Signing)
         .map_err(|e| CryptoError::Other(format!("Failed to generate key pair: {e:?}")))?;
     let mut public_key = [0; 65];
     let public_key = private_key
@@ -21,20 +23,20 @@ fn generate_certificate_impl() -> Result<DtlsCert, CryptoError> {
         .map_err(|e| CryptoError::Other(format!("Failed to export public key: {e:?}")))?;
 
     let mut serial = [0u8; 16];
-    crate::platform_crypto::random(&mut serial)
+    platform_crypto::random(&mut serial)
         .map_err(|_| CryptoError::Other("Failed to generate random serial".into()))?;
     serial[0] &= 0x7F; // Ensure positive
 
     let mut signature = [0; 72];
     let signature = &mut signature;
     let signing_key = &private_key;
-    let certificate = crate::cert::build_self_signed_certificate(
+    let certificate = cert::build_self_signed_certificate(
         "WebRTC",
         serial,
         public_key,
         move |tbs_certificate| {
             signing_key
-                .sign(EcHash::Sha256, tbs_certificate, signature)
+                .sign(platform_crypto::EcHash::Sha256, tbs_certificate, signature)
                 .map_err(|e| CryptoError::Other(format!("Failed to sign: {e:?}")))
         },
     )?;
@@ -48,7 +50,7 @@ fn generate_certificate_impl() -> Result<DtlsCert, CryptoError> {
             "Unexpected CryptoKit private key contents: {err:?}"
         ))
     })?;
-    let private_key_der = crate::cert::build_pkcs8(private_scalar, public_key)?;
+    let private_key_der = cert::build_pkcs8(private_scalar, public_key)?;
 
     Ok(DtlsCert {
         certificate,
@@ -89,7 +91,7 @@ impl DtlsProvider for AppleCryptoDtlsProvider {
         }
 
         let config = builder
-            .with_crypto_provider(crate::dimpl_provider::default_provider())
+            .with_crypto_provider(dimpl_provider::default_provider())
             .build()
             .map_err(|e| CryptoError::Other(format!("dimpl config creation failed: {e}")))?;
 
@@ -165,6 +167,8 @@ impl DtlsInstance for AppleCryptoDtlsInstance {
 
 #[cfg(test)]
 mod tests {
+    use crate::dimpl_provider;
+
     #[test]
     fn generate_self_signed_certificate() {
         use der::{Decode, Reader};
@@ -179,7 +183,7 @@ mod tests {
             .unwrap()
             .tlv_bytes()
             .unwrap();
-        let provider = crate::dimpl_provider::default_provider();
+        let provider = dimpl_provider::default_provider();
         provider
             .signature_verification
             .verify_signature(
