@@ -18,11 +18,11 @@ impl HashProvider for AppleHashProvider {
 
 pub(super) static HASH_PROVIDER: AppleHashProvider = AppleHashProvider;
 
-struct Sha256Context(crate::cryptokit::Hash<32>);
+struct Sha256Context(crate::platform_crypto::Hash<32>);
 
 impl Sha256Context {
     fn new() -> Self {
-        Self(crate::cryptokit::Hash::new())
+        Self(crate::platform_crypto::Hash::new())
     }
 }
 
@@ -44,11 +44,11 @@ impl HashContext for Sha256Context {
     }
 }
 
-struct Sha384Context(crate::cryptokit::Hash<48>);
+struct Sha384Context(crate::platform_crypto::Hash<48>);
 
 impl Sha384Context {
     fn new() -> Self {
-        Self(crate::cryptokit::Hash::new())
+        Self(crate::platform_crypto::Hash::new())
     }
 }
 

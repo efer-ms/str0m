@@ -2,6 +2,7 @@
 //!
 
 use str0m_proto::crypto::CryptoError;
+use zeroize::Zeroizing;
 
 // ---------------------------------------------------------------------------
 // X.509 / PKCS#8 certificate helpers
@@ -81,10 +82,16 @@ pub fn build_pkcs8(
         encode_sequence(&[encode_oid(ec_public_key_oid), encode_oid(prime256v1_oid)].concat());
 
     // PrivateKey: SEC1 ECPrivateKey wrapped in OCTET STRING
-    let ec_private_key = encode_ec_private_key(private_scalar, public_key_bytes)?;
-    let private_key = encode_tag(0x04, &ec_private_key); // OCTET STRING
+    let ec_private_key = Zeroizing::new(encode_ec_private_key(private_scalar, public_key_bytes)?);
+    let private_key = Zeroizing::new(encode_tag(0x04, &ec_private_key)); // OCTET STRING
 
-    Ok(encode_sequence(&[version, algorithm, private_key].concat()))
+    let mut content = Zeroizing::new(Vec::with_capacity(
+        version.len() + algorithm.len() + private_key.len(),
+    ));
+    content.extend_from_slice(&version);
+    content.extend_from_slice(&algorithm);
+    content.extend_from_slice(&private_key);
+    Ok(encode_sequence(&content))
 }
 
 // --- ASN.1 DER encoding helpers (private) ---
@@ -191,7 +198,7 @@ fn encode_ec_private_key(
     public_key_bytes: &[u8],
 ) -> Result<Vec<u8>, CryptoError> {
     let version = encode_integer(&[1]);
-    let private_key = encode_tag(0x04, private_scalar); // OCTET STRING
+    let private_key = Zeroizing::new(encode_tag(0x04, private_scalar)); // OCTET STRING
 
     // Parameters: prime256v1 OID
     let prime256v1_oid = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
@@ -201,7 +208,12 @@ fn encode_ec_private_key(
     let public_key_bits = encode_bit_string(public_key_bytes);
     let public_key = encode_explicit_tag(1, &public_key_bits);
 
-    Ok(encode_sequence(
-        &[version, private_key, params, public_key].concat(),
-    ))
+    let mut content = Zeroizing::new(Vec::with_capacity(
+        version.len() + private_key.len() + params.len() + public_key.len(),
+    ));
+    content.extend_from_slice(&version);
+    content.extend_from_slice(&private_key);
+    content.extend_from_slice(&params);
+    content.extend_from_slice(&public_key);
+    Ok(encode_sequence(&content))
 }

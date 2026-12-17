@@ -8,7 +8,7 @@ pub(crate) struct AppleCryptoSha256Provider;
 
 impl Sha256Provider for AppleCryptoSha256Provider {
     fn sha256(&self, data: &[u8]) -> [u8; 32] {
-        crate::cryptokit::sha256(data)
+        crate::platform_crypto::sha256(data)
     }
 }
 

@@ -7,7 +7,7 @@ pub(crate) struct AppleCryptoSha1Provider;
 
 impl Sha1Provider for AppleCryptoSha1Provider {
     fn sha1(&self, data: &[u8]) -> [u8; 20] {
-        crate::cryptokit::sha1(data)
+        crate::platform_crypto::sha1(data)
     }
 }
 
@@ -23,7 +23,7 @@ impl std::fmt::Debug for AppleCryptoSha1HmacProvider {
 
 impl Sha1HmacProvider for AppleCryptoSha1HmacProvider {
     fn sha1_hmac(&self, key: &[u8], payloads: &[&[u8]]) -> [u8; 20] {
-        crate::cryptokit::hmac(key, payloads)
+        crate::platform_crypto::hmac(key, payloads)
     }
 }
 

@@ -10,7 +10,7 @@ const AES_GCM_TAG_LEN: usize = 16;
 
 /// AES-GCM cipher implementation using CryptoKit.
 struct AesGcm {
-    key: crate::cryptokit::AesGcm,
+    key: crate::platform_crypto::AesGcm,
 }
 
 impl std::fmt::Debug for AesGcm {
@@ -27,7 +27,7 @@ impl AesGcm {
             });
         }
         Ok(Self {
-            key: crate::cryptokit::AesGcm::new(key)
+            key: crate::platform_crypto::AesGcm::new(key)
                 .map_err(|_| CryptoError::OperationFailed(CryptoOperation::Encrypt))?,
         })
     }
@@ -210,7 +210,7 @@ pub(super) static ALL_DTLS13_CIPHER_SUITES: &[&dyn SupportedDtls13CipherSuite] =
 /// AES-ECB single block encryption for record number protection.
 fn aes_ecb_encrypt(key: &[u8], input: &[u8; 16]) -> [u8; 16] {
     let mut output = [0u8; 16];
-    crate::common_crypto::aes_ecb_round(key, input, &mut output)
+    crate::platform_crypto::aes_ecb_round(key, input, &mut output)
         .expect("AES-ECB encryption failed");
     output
 }
