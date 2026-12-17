@@ -18,6 +18,9 @@ EC public keys use uncompressed X9.63 points. Signing keeps the P256/SHA256
 and P384/SHA384 policy; verification accepts either hash with either curve.
 Retained immutable key contexts are released by Rust RAII; exported private
 scalars and ECDH secrets use zeroizing Rust buffers.
+Generated EC keys do not require compact representation. Public keys, signatures
+and ECDH secrets are written into bounded caller buffers without temporary Rust
+heap allocations; key purpose and signature hashes use typed Rust selectors.
 Private keys may be SEC1 or PKCS#8 (DER or PEM), including keys without an
 embedded public point; supplied public points must match the private scalar.
 

@@ -263,17 +263,20 @@ unsafe impl Send for EcKey {}
 unsafe impl Sync for EcKey {}
 
 impl EcKey {
-    pub(crate) fn generate(curve: EcCurve, agreement: bool) -> Result<Self, Error> {
-        Self::new(curve, agreement, &[])
+    pub(crate) fn generate(curve: EcCurve, purpose: EcKeyPurpose) -> Result<Self, Error> {
+        Self::new(curve, purpose, &[])
     }
 
-    fn new(curve: EcCurve, agreement: bool, scalar: &[u8]) -> Result<Self, Error> {
+    fn new(curve: EcCurve, purpose: EcKeyPurpose, scalar: &[u8]) -> Result<Self, Error> {
         // SAFETY: Valid curve and borrowed scalar; Swift copies the scalar and
         // returns one retained context, or null on invalid input.
         let context = unsafe {
             str0m_cryptokit_ec_key_new(
                 curve.scalar_len(),
-                i32::from(agreement),
+                match purpose {
+                    EcKeyPurpose::Signing => 0,
+                    EcKeyPurpose::Agreement => 1,
+                },
                 scalar.as_ptr(),
                 scalar.len(),
             )
@@ -288,16 +291,18 @@ impl EcKey {
         if scalar.len() != curve.scalar_len() {
             return Err(Error::InvalidKeyLength);
         }
-        Self::new(curve, false, scalar)
+        Self::new(curve, EcKeyPurpose::Signing, scalar)
     }
 
-    pub(crate) fn public_key(&self) -> Vec<u8> {
-        let mut output = vec![0; self.curve.public_len()];
+    pub(crate) fn public_key<'a>(&self, output: &'a mut [u8]) -> Result<&'a [u8], Error> {
+        let output = output
+            .get_mut(..self.curve.public_len())
+            .ok_or(Error::OutputTooSmall)?;
         // SAFETY: The live context writes exactly the selected curve's X9.63 point.
         unsafe {
             str0m_cryptokit_ec_key_public(self.context.as_ptr(), output.as_mut_ptr());
         }
-        output
+        Ok(output)
     }
 
     pub(crate) fn private_scalar(&self) -> zeroize::Zeroizing<Vec<u8>> {
@@ -310,18 +315,22 @@ impl EcKey {
         output
     }
 
-    pub(crate) fn sign(&self, hash: usize, data: &[u8]) -> Result<Vec<u8>, Error> {
-        if !matches!(hash, 32 | 48) {
-            return Err(Error::OperationFailed);
-        }
-        let mut output = vec![0; 2 * self.curve.scalar_len() + 8];
+    pub(crate) fn sign<'a>(
+        &self,
+        hash: EcHash,
+        data: &[u8],
+        output: &'a mut [u8],
+    ) -> Result<&'a [u8], Error> {
+        let output = output
+            .get_mut(..2 * self.curve.scalar_len() + 8)
+            .ok_or(Error::OutputTooSmall)?;
         let mut written = 0;
         // SAFETY: The context is live; borrowed input and maximum-size DER
         // output are disjoint and remain valid for the call.
         let status = unsafe {
             str0m_cryptokit_ec_sign(
                 self.context.as_ptr(),
-                hash,
+                hash.digest_len(),
                 data.as_ptr(),
                 data.len(),
                 output.as_mut_ptr(),
@@ -331,17 +340,19 @@ impl EcKey {
         if status != 0 || written > output.len() {
             return Err(Error::OperationFailed);
         }
-        output.truncate(written);
-        Ok(output)
+        Ok(&output[..written])
     }
 
-    pub(crate) fn agree(&self, peer: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>, Error> {
+    pub(crate) fn agree<'a>(&self, peer: &[u8], output: &'a mut [u8]) -> Result<&'a [u8], Error> {
         if peer.len() != self.curve.public_len() || peer.first() != Some(&4) {
             return Err(Error::InvalidKey);
         }
-        let mut output = zeroize::Zeroizing::new(vec![0; self.curve.scalar_len()]);
+        let output = output
+            .get_mut(..self.curve.scalar_len())
+            .ok_or(Error::OutputTooSmall)?;
         // SAFETY: The context is live; Swift validates the borrowed point and
-        // writes exactly scalar_len secret bytes only on success.
+        // writes exactly scalar_len secret bytes only on success. Callers use
+        // zeroizing storage for the returned secret.
         let status = unsafe {
             str0m_cryptokit_ec_agree(
                 self.context.as_ptr(),
@@ -358,6 +369,27 @@ impl EcKey {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum EcKeyPurpose {
+    Signing,
+    Agreement,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum EcHash {
+    Sha256,
+    Sha384,
+}
+
+impl EcHash {
+    const fn digest_len(self) -> usize {
+        match self {
+            Self::Sha256 => 32,
+            Self::Sha384 => 48,
+        }
+    }
+}
+
 impl Drop for EcKey {
     fn drop(&mut self) {
         // SAFETY: This handle owns and releases exactly one retained reference.
@@ -367,7 +399,7 @@ impl Drop for EcKey {
 
 pub(crate) fn ec_verify(
     curve: EcCurve,
-    hash: usize,
+    hash: EcHash,
     public_key: &[u8],
     data: &[u8],
     signature: &[u8],
@@ -375,15 +407,12 @@ pub(crate) fn ec_verify(
     if public_key.len() != curve.public_len() || public_key.first() != Some(&4) {
         return Err(Error::InvalidKey);
     }
-    if !matches!(hash, 32 | 48) {
-        return Err(Error::OperationFailed);
-    }
     // SAFETY: All inputs are borrowed, disjoint from any output, and live for
     // the call. Swift validates public key and DER signature without trapping.
     let status = unsafe {
         str0m_cryptokit_ec_verify(
             curve.scalar_len(),
-            hash,
+            hash.digest_len(),
             public_key.as_ptr(),
             public_key.len(),
             data.as_ptr(),
@@ -717,29 +746,102 @@ mod tests {
     }
 
     #[test]
+    fn ec_output_buffers_are_bounded_and_failures_preserve_contents() {
+        for curve in [EcCurve::P256, EcCurve::P384] {
+            let signing = EcKey::generate(curve, EcKeyPurpose::Signing).unwrap();
+            let agreement = EcKey::generate(curve, EcKeyPurpose::Agreement).unwrap();
+            let peer = EcKey::generate(curve, EcKeyPurpose::Agreement).unwrap();
+            let mut peer_buffer = [0; 97];
+            let peer_public = peer.public_key(&mut peer_buffer).unwrap();
+            let mut public = [0xa5; 100];
+            assert_eq!(
+                signing.public_key(&mut public).unwrap().len(),
+                curve.public_len()
+            );
+            assert!(public[curve.public_len()..].iter().all(|&b| b == 0xa5));
+            let mut signature = [0xa5; 108];
+            let signed = signing
+                .sign(EcHash::Sha256, b"message", &mut signature)
+                .unwrap();
+            let signature_len = signed.len();
+            ec_verify(
+                curve,
+                EcHash::Sha256,
+                &public[..curve.public_len()],
+                b"message",
+                signed,
+            )
+            .unwrap();
+            assert!(signature[signature_len..].iter().all(|&b| b == 0xa5));
+            let mut secret = zeroize::Zeroizing::new([0xa5; 52]);
+            assert_eq!(
+                agreement.agree(peer_public, secret.as_mut()).unwrap().len(),
+                curve.scalar_len()
+            );
+            assert!(secret[curve.scalar_len()..].iter().all(|&b| b == 0xa5));
+
+            let mut output = [0xa5; 108];
+            for length in [0, curve.public_len() - 1] {
+                assert_eq!(
+                    signing.public_key(&mut output[..length]),
+                    Err(Error::OutputTooSmall)
+                );
+            }
+            for length in [0, 2 * curve.scalar_len() + 7] {
+                assert_eq!(
+                    signing.sign(EcHash::Sha256, b"message", &mut output[..length]),
+                    Err(Error::OutputTooSmall)
+                );
+            }
+            for length in [0, curve.scalar_len() - 1] {
+                assert_eq!(
+                    agreement.agree(peer_public, &mut output[..length]),
+                    Err(Error::OutputTooSmall)
+                );
+            }
+            assert_eq!(
+                agreement.sign(EcHash::Sha256, b"message", &mut output),
+                Err(Error::OperationFailed)
+            );
+            assert_eq!(
+                signing.agree(peer_public, &mut output),
+                Err(Error::OperationFailed)
+            );
+            let mut invalid_peer = [0; 97];
+            invalid_peer[0] = 4;
+            assert_eq!(
+                agreement.agree(&invalid_peer[..curve.public_len()], &mut output),
+                Err(Error::InvalidKey)
+            );
+            assert_eq!(output, [0xa5; 108]);
+        }
+    }
+
+    #[test]
     fn ec_keys_preserve_formats_hash_choices_and_thread_safety() {
         for curve in [EcCurve::P256, EcCurve::P384] {
-            let key = EcKey::generate(curve, false).unwrap();
+            let key = EcKey::generate(curve, EcKeyPurpose::Signing).unwrap();
             let scalar = key.private_scalar();
             let imported = EcKey::import(curve, &scalar).unwrap();
-            let public = key.public_key();
+            let mut public_buffer = [0; 97];
+            let public = key.public_key(&mut public_buffer).unwrap();
             assert_eq!(public.len(), curve.public_len());
             assert_eq!(public[0], 4);
-            assert_eq!(imported.public_key(), public);
+            assert_eq!(imported.public_key(&mut [0; 97]).unwrap(), public);
             drop(scalar);
             drop(key);
 
             std::thread::scope(|scope| {
-                for hash in [32, 48] {
+                for hash in [EcHash::Sha256, EcHash::Sha384] {
                     let key = &imported;
-                    let public = &public;
                     scope.spawn(move || {
                         for data in [b"".as_slice(), b"message"] {
-                            let signature = key.sign(hash, data).unwrap();
+                            let mut signature_buffer = [0; 104];
+                            let signature = key.sign(hash, data, &mut signature_buffer).unwrap();
                             assert_eq!(signature[0], 0x30);
-                            ec_verify(curve, hash, public, data, &signature).unwrap();
+                            ec_verify(curve, hash, public, data, signature).unwrap();
                             assert_eq!(
-                                ec_verify(curve, hash, public, b"tampered", &signature),
+                                ec_verify(curve, hash, public, b"tampered", signature),
                                 Err(Error::InvalidSignature)
                             );
                             for invalid in [&[][..], &[0; 8], &signature[..signature.len() - 1]] {
@@ -752,12 +854,15 @@ mod tests {
                     });
                 }
             });
-            std::thread::spawn(move || {
-                let signature = imported.sign(32, b"moved key").unwrap();
-                ec_verify(curve, 32, &public, b"moved key", &signature).unwrap();
-            })
-            .join()
-            .unwrap();
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    let mut signature_buffer = [0; 104];
+                    let signature = imported
+                        .sign(EcHash::Sha256, b"moved key", &mut signature_buffer)
+                        .unwrap();
+                    ec_verify(curve, EcHash::Sha256, public, b"moved key", signature).unwrap();
+                });
+            });
         }
     }
 
@@ -776,15 +881,19 @@ mod tests {
                     Err(Error::InvalidKey)
                 ));
             }
-            let key = EcKey::generate(curve, false).unwrap();
-            let signature = key.sign(32, b"message").unwrap();
+            let key = EcKey::generate(curve, EcKeyPurpose::Signing).unwrap();
+            let mut signature_buffer = [0; 104];
+            let signature = key
+                .sign(EcHash::Sha256, b"message", &mut signature_buffer)
+                .unwrap();
             let mut off_curve = vec![0; curve.public_len()];
             off_curve[0] = 4;
-            let mut wrong_prefix = key.public_key();
+            let mut public_buffer = [0; 97];
+            let mut wrong_prefix = key.public_key(&mut public_buffer).unwrap().to_vec();
             wrong_prefix[0] = 2;
             for point in [&[][..], &[0; 8], &off_curve, &wrong_prefix] {
                 assert_eq!(
-                    ec_verify(curve, 32, point, b"message", &signature),
+                    ec_verify(curve, EcHash::Sha256, point, b"message", signature),
                     Err(Error::InvalidKey)
                 );
             }
@@ -811,7 +920,14 @@ mod tests {
             "022100",
             "F7CB1C942D657C41D436C7A1B6E29F65F3E900DBB9AFF4064DC4AB2F843ACDA8"
         ));
-        ec_verify(EcCurve::P256, 32, &public, b"sample", &signature).unwrap();
+        ec_verify(
+            EcCurve::P256,
+            EcHash::Sha256,
+            &public,
+            b"sample",
+            &signature,
+        )
+        .unwrap();
 
         // RFC 6979 A.2.6: ECDSA P-384, SHA-384, message "sample".
         let public = decode(concat!(
@@ -825,7 +941,14 @@ mod tests {
             "023100",
             "99EF4AEB15F178CEA1FE40DB2603138F130E740A19624526203B6351D0A3A94FA329C145786E679E7B82C71A38628AC8"
         ));
-        ec_verify(EcCurve::P384, 48, &public, b"sample", &signature).unwrap();
+        ec_verify(
+            EcCurve::P384,
+            EcHash::Sha384,
+            &public,
+            b"sample",
+            &signature,
+        )
+        .unwrap();
     }
 
     #[test]

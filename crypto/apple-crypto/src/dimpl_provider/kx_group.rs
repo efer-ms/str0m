@@ -5,7 +5,7 @@ use dimpl::{CryptoError, CryptoOperation};
 
 use dimpl::crypto::{ActiveKeyExchange, NamedGroup, SupportedKxGroup};
 
-use crate::platform_crypto::{self, EcCurve, EcKey, HybridKeyExchange};
+use crate::platform_crypto::{self, EcCurve, EcKey, EcKeyPurpose, HybridKeyExchange};
 
 /// ECDHE key exchange implementation using CryptoKit.
 struct EcdhKeyExchange {
@@ -40,10 +40,14 @@ impl EcdhKeyExchange {
             _ => return Err(CryptoError::UnsupportedKeyExchangeGroup(group)),
         };
 
-        let private_key = EcKey::generate(curve, true)
+        let private_key = EcKey::generate(curve, EcKeyPurpose::Agreement)
             .map_err(|_| CryptoError::OperationFailed(CryptoOperation::GenerateEphemeralKey))?;
+        let mut public = [0; 97];
+        let public = private_key
+            .public_key(&mut public)
+            .map_err(|_| CryptoError::OperationFailed(CryptoOperation::ComputePublicKey))?;
         buf.clear();
-        buf.extend_from_slice(&private_key.public_key());
+        buf.extend_from_slice(public);
 
         Ok(Self {
             private_key,
@@ -59,16 +63,17 @@ impl ActiveKeyExchange for EcdhKeyExchange {
     }
 
     fn complete(self: Box<Self>, peer_pub: &[u8], out: &mut Buf) -> Result<(), CryptoError> {
-        let secret = self
-            .private_key
-            .agree(peer_pub)
-            .map_err(|error| match error {
-                platform_crypto::Error::InvalidKey => CryptoError::InvalidPublicKey(self.group),
-                _ => CryptoError::OperationFailed(CryptoOperation::CompleteKeyExchange),
-            })?;
+        let mut secret = zeroize::Zeroizing::new([0; 48]);
+        let secret =
+            self.private_key
+                .agree(peer_pub, secret.as_mut())
+                .map_err(|error| match error {
+                    platform_crypto::Error::InvalidKey => CryptoError::InvalidPublicKey(self.group),
+                    _ => CryptoError::OperationFailed(CryptoOperation::CompleteKeyExchange),
+                })?;
 
         out.clear();
-        out.extend_from_slice(&secret);
+        out.extend_from_slice(secret);
 
         Ok(())
     }

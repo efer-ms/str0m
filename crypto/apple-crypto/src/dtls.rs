@@ -8,26 +8,33 @@ use str0m_proto::crypto::DtlsVersion;
 use str0m_proto::crypto::dtls::ProtocolVersion;
 use str0m_proto::crypto::dtls::{DtlsCert, DtlsImplError, DtlsInstance, DtlsOutput, DtlsProvider};
 
+use crate::platform_crypto::{EcCurve, EcHash, EcKey, EcKeyPurpose};
+
 // Certificate Generation
 
 fn generate_certificate_impl() -> Result<DtlsCert, CryptoError> {
-    let private_key =
-        crate::platform_crypto::EcKey::generate(crate::platform_crypto::EcCurve::P256, false)
-            .map_err(|e| CryptoError::Other(format!("Failed to generate key pair: {e:?}")))?;
-    let public_key = private_key.public_key();
+    let private_key = EcKey::generate(EcCurve::P256, EcKeyPurpose::Signing)
+        .map_err(|e| CryptoError::Other(format!("Failed to generate key pair: {e:?}")))?;
+    let mut public_key = [0; 65];
+    let public_key = private_key
+        .public_key(&mut public_key)
+        .map_err(|e| CryptoError::Other(format!("Failed to export public key: {e:?}")))?;
 
     let mut serial = [0u8; 16];
     crate::platform_crypto::random(&mut serial)
         .map_err(|_| CryptoError::Other("Failed to generate random serial".into()))?;
     serial[0] &= 0x7F; // Ensure positive
 
+    let mut signature = [0; 72];
+    let signature = &mut signature;
+    let signing_key = &private_key;
     let certificate = crate::cert::build_self_signed_certificate(
         "WebRTC",
         serial,
-        &public_key,
-        |tbs_certificate| {
-            private_key
-                .sign(32, tbs_certificate)
+        public_key,
+        move |tbs_certificate| {
+            signing_key
+                .sign(EcHash::Sha256, tbs_certificate, signature)
                 .map_err(|e| CryptoError::Other(format!("Failed to sign: {e:?}")))
         },
     )?;
@@ -38,7 +45,7 @@ fn generate_certificate_impl() -> Result<DtlsCert, CryptoError> {
             "Unexpected CryptoKit private key contents: {err:?}"
         ))
     })?;
-    let private_key_der = crate::cert::build_pkcs8(private_scalar, &public_key)?;
+    let private_key_der = crate::cert::build_pkcs8(private_scalar, public_key)?;
 
     Ok(DtlsCert {
         certificate,

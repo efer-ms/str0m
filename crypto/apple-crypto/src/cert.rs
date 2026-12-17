@@ -9,14 +9,15 @@ use zeroize::Zeroizing;
 // ---------------------------------------------------------------------------
 
 /// Build a self-signed X.509 v3 certificate.
-pub fn build_self_signed_certificate<SignFn>(
+pub fn build_self_signed_certificate<SignFn, Signature>(
     common_name: &str,
     serial_number: [u8; 16],
     public_key_bytes: &[u8],
     sign_with_ecdsa_sha256: SignFn,
 ) -> Result<Vec<u8>, CryptoError>
 where
-    SignFn: FnOnce(&[u8]) -> Result<Vec<u8>, CryptoError>,
+    SignFn: FnOnce(&[u8]) -> Result<Signature, CryptoError>,
+    Signature: AsRef<[u8]>,
 {
     let mut tbs_certificate = Vec::new();
 
@@ -56,7 +57,7 @@ where
     let sig_algorithm = encode_algorithm_identifier(ecdsa_with_sha256_oid);
 
     // Signature as BIT STRING (prepend 0x00 for no unused bits)
-    let signature_bits = encode_bit_string(&signature);
+    let signature_bits = encode_bit_string(signature.as_ref());
 
     // Full certificate SEQUENCE
     let mut signed_certificate = Vec::new();

@@ -27,16 +27,16 @@ public func ecKeyNew(
         switch (curve, agreement != 0) {
         case (32, false):
             key = .signing256(
-                count == 0 ? P256.Signing.PrivateKey() :
+                count == 0 ? P256.Signing.PrivateKey(compactRepresentable: false) :
                     try P256.Signing.PrivateKey(rawRepresentation: bytes))
         case (48, false):
             key = .signing384(
-                count == 0 ? P384.Signing.PrivateKey() :
+                count == 0 ? P384.Signing.PrivateKey(compactRepresentable: false) :
                     try P384.Signing.PrivateKey(rawRepresentation: bytes))
         case (32, true):
-            key = .agreement256(P256.KeyAgreement.PrivateKey())
+            key = .agreement256(P256.KeyAgreement.PrivateKey(compactRepresentable: false))
         case (48, true):
-            key = .agreement384(P384.KeyAgreement.PrivateKey())
+            key = .agreement384(P384.KeyAgreement.PrivateKey(compactRepresentable: false))
         default: return nil
         }
         return Unmanaged.passRetained(EcKey(key)).toOpaque()
