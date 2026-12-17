@@ -1,4 +1,4 @@
-use crate::{IceError, parse};
+use crate::IceError;
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize, Serializer};
 use std::collections::hash_map::DefaultHasher;
@@ -322,7 +322,7 @@ impl Candidate {
     /// Expects the format from RFC 5245 section 15.1, e.g.
     /// `candidate:1 1 udp 2113929471 203.0.113.100 10100 typ host`.
     pub fn from_sdp_string(s: &str) -> Result<Self, IceError> {
-        parse::parse_candidate(s)
+        crate::parse::parse_candidate(s)
     }
 
     /// Creates a peer reflexive ICE candidate.
