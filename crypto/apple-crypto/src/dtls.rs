@@ -39,8 +39,11 @@ fn generate_certificate_impl() -> Result<DtlsCert, CryptoError> {
         },
     )?;
 
-    let private_scalar = private_key.private_scalar();
-    let private_scalar = private_scalar.as_slice().try_into().map_err(|err| {
+    let mut private_scalar = zeroize::Zeroizing::new([0; 32]);
+    let private_scalar = private_key
+        .private_scalar(private_scalar.as_mut())
+        .map_err(|e| CryptoError::Other(format!("Failed to export private scalar: {e:?}")))?;
+    let private_scalar = private_scalar.try_into().map_err(|err| {
         CryptoError::Other(format!(
             "Unexpected CryptoKit private key contents: {err:?}"
         ))

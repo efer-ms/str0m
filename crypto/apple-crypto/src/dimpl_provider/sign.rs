@@ -207,13 +207,14 @@ mod tests {
             (EcCurve::P384, OID_P384, HashAlgorithm::SHA384),
         ] {
             let original = EcKey::generate(curve, EcKeyPurpose::Signing).unwrap();
-            let scalar = original.private_scalar();
+            let mut scalar_buffer = zeroize::Zeroizing::new([0; 48]);
+            let scalar = original.private_scalar(scalar_buffer.as_mut()).unwrap();
             let mut public_buffer = [0; 97];
             let public = original.public_key(&mut public_buffer).unwrap();
             for include_public in [false, true] {
                 let sec1 = zeroize::Zeroizing::new(
                     sec1::EcPrivateKey {
-                        private_key: &scalar,
+                        private_key: scalar,
                         parameters: Some(sec1::EcParameters::NamedCurve(oid)),
                         public_key: include_public.then_some(public),
                     }
@@ -279,7 +280,8 @@ mod tests {
         ));
         for (curve, oid) in [(EcCurve::P256, OID_P256), (EcCurve::P384, OID_P384)] {
             let key = EcKey::generate(curve, EcKeyPurpose::Signing).unwrap();
-            let scalar = key.private_scalar();
+            let mut scalar_buffer = zeroize::Zeroizing::new([0; 48]);
+            let scalar = key.private_scalar(scalar_buffer.as_mut()).unwrap();
             let mut public_buffer = [0; 97];
             let public = key.public_key(&mut public_buffer).unwrap();
             let mut other_public_buffer = [0; 97];
@@ -294,7 +296,7 @@ mod tests {
             for invalid_public in [other_public, &off_curve, &wrong_prefix] {
                 let der = zeroize::Zeroizing::new(
                     sec1::EcPrivateKey {
-                        private_key: &scalar,
+                        private_key: scalar,
                         parameters: Some(sec1::EcParameters::NamedCurve(oid)),
                         public_key: Some(invalid_public),
                     }
@@ -329,7 +331,8 @@ mod tests {
     #[test]
     fn rejects_conflicting_or_unsupported_curve_metadata() {
         let key = EcKey::generate(EcCurve::P256, EcKeyPurpose::Signing).unwrap();
-        let scalar = key.private_scalar();
+        let mut scalar_buffer = zeroize::Zeroizing::new([0; 32]);
+        let scalar = key.private_scalar(scalar_buffer.as_mut()).unwrap();
         let mut public_buffer = [0; 97];
         let public = key.public_key(&mut public_buffer).unwrap();
         for (outer_algorithm, outer_curve, inner_curve) in [
@@ -339,7 +342,7 @@ mod tests {
         ] {
             let sec1 = zeroize::Zeroizing::new(
                 sec1::EcPrivateKey {
-                    private_key: &scalar,
+                    private_key: scalar,
                     parameters: Some(sec1::EcParameters::NamedCurve(inner_curve)),
                     public_key: Some(public),
                 }

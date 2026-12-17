@@ -305,14 +305,16 @@ impl EcKey {
         Ok(output)
     }
 
-    pub(crate) fn private_scalar(&self) -> zeroize::Zeroizing<Vec<u8>> {
-        let mut output = zeroize::Zeroizing::new(vec![0; self.curve.scalar_len()]);
-        // SAFETY: The live context writes exactly scalar_len bytes into owned,
-        // zeroizing storage. No borrowed Swift key storage escapes the call.
+    pub(crate) fn private_scalar<'a>(&self, output: &'a mut [u8]) -> Result<&'a [u8], Error> {
+        let output = output
+            .get_mut(..self.curve.scalar_len())
+            .ok_or(Error::OutputTooSmall)?;
+        // SAFETY: The live context writes exactly scalar_len bytes into the
+        // borrowed output. Callers use zeroizing storage; no Swift key storage escapes.
         unsafe {
             str0m_cryptokit_ec_key_scalar(self.context.as_ptr(), output.as_mut_ptr());
         }
-        output
+        Ok(output)
     }
 
     pub(crate) fn sign<'a>(
@@ -779,6 +781,27 @@ mod tests {
                 curve.scalar_len()
             );
             assert!(secret[curve.scalar_len()..].iter().all(|&b| b == 0xa5));
+            let mut scalar_buffer = zeroize::Zeroizing::new([0xa5; 52]);
+            let scalar = signing.private_scalar(scalar_buffer.as_mut()).unwrap();
+            assert_eq!(scalar.len(), curve.scalar_len());
+            let imported = EcKey::import(curve, scalar).unwrap();
+            assert_eq!(
+                imported.public_key(&mut [0; 97]).unwrap(),
+                &public[..curve.public_len()]
+            );
+            assert!(
+                scalar_buffer[curve.scalar_len()..]
+                    .iter()
+                    .all(|&b| b == 0xa5)
+            );
+            for length in [0, curve.scalar_len() - 1] {
+                scalar_buffer.fill(0xa5);
+                assert_eq!(
+                    signing.private_scalar(&mut scalar_buffer[..length]),
+                    Err(Error::OutputTooSmall)
+                );
+                assert_eq!(scalar_buffer.as_ref(), &[0xa5; 52]);
+            }
 
             let mut output = [0xa5; 108];
             for length in [0, curve.public_len() - 1] {
@@ -821,14 +844,15 @@ mod tests {
     fn ec_keys_preserve_formats_hash_choices_and_thread_safety() {
         for curve in [EcCurve::P256, EcCurve::P384] {
             let key = EcKey::generate(curve, EcKeyPurpose::Signing).unwrap();
-            let scalar = key.private_scalar();
-            let imported = EcKey::import(curve, &scalar).unwrap();
+            let mut scalar_buffer = zeroize::Zeroizing::new([0; 48]);
+            let scalar = key.private_scalar(scalar_buffer.as_mut()).unwrap();
+            let imported = EcKey::import(curve, scalar).unwrap();
             let mut public_buffer = [0; 97];
             let public = key.public_key(&mut public_buffer).unwrap();
             assert_eq!(public.len(), curve.public_len());
             assert_eq!(public[0], 4);
             assert_eq!(imported.public_key(&mut [0; 97]).unwrap(), public);
-            drop(scalar);
+            drop(scalar_buffer);
             drop(key);
 
             std::thread::scope(|scope| {
