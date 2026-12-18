@@ -72,6 +72,8 @@ impl EcdhKeyExchange {
     }
 }
 
+const MAX_ECDH_SECRET_LEN: usize = 384 / 8;
+
 impl ActiveKeyExchange for EcdhKeyExchange {
     fn pub_key(&self) -> &[u8] {
         &self.public_key_bytes
@@ -104,7 +106,7 @@ impl ActiveKeyExchange for EcdhKeyExchange {
             .map_err(|_| CryptoError::OperationFailed(CryptoOperation::CompleteKeyExchange))?;
 
         let expected = ec_group.degree().div_ceil(8) as usize;
-        let mut shared_secret = Zeroizing::new([0; 48]);
+        let mut shared_secret = Zeroizing::new([0; MAX_ECDH_SECRET_LEN]);
         let output = shared_secret
             .get_mut(..expected)
             .ok_or(CryptoError::OperationFailed(

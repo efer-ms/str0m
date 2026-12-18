@@ -31,6 +31,9 @@ impl std::fmt::Debug for EcdsaSigningKey {
     }
 }
 
+// P-384 is the largest supported curve: two 49-byte signed INTEGERs plus DER headers.
+const MAX_ECDSA_DER_SIGNATURE_LEN: usize = 104;
+
 impl SigningKeyTrait for EcdsaSigningKey {
     fn sign(
         &mut self,
@@ -56,7 +59,7 @@ impl SigningKeyTrait for EcdsaSigningKey {
         signer
             .update(data)
             .map_err(|_| CryptoError::OperationFailed(CryptoOperation::Sign))?;
-        let mut signature = [0; 104];
+        let mut signature = [0; MAX_ECDSA_DER_SIGNATURE_LEN];
         let required = signer
             .len()
             .map_err(|_| CryptoError::OperationFailed(CryptoOperation::Sign))?;

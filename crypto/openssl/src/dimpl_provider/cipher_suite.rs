@@ -11,6 +11,9 @@ use openssl::cipher_ctx::CipherCtx;
 use zeroize::{Zeroize, Zeroizing};
 
 const AEAD_TAG_LEN: usize = 16;
+const MAX_AEAD_KEY_LEN: usize = 256 / 8;
+// Reserve one AES block for OpenSSL's update/final output requirements.
+const AEAD_OUTPUT_SLACK: usize = 16;
 
 // ============================================================================
 // Shared AEAD helpers
@@ -18,7 +21,7 @@ const AEAD_TAG_LEN: usize = 16;
 
 pub(super) struct Aead {
     cipher: fn() -> &'static CipherRef,
-    key: Zeroizing<[u8; 32]>,
+    key: Zeroizing<[u8; MAX_AEAD_KEY_LEN]>,
     key_len: usize,
     encrypt_ctx: Option<CipherCtx>,
     decrypt_ctx: Option<CipherCtx>,
@@ -27,7 +30,7 @@ pub(super) struct Aead {
 
 impl Aead {
     pub(super) fn new(cipher: fn() -> &'static CipherRef, key: &[u8]) -> Self {
-        let mut stored_key = Zeroizing::new([0; 32]);
+        let mut stored_key = Zeroizing::new([0; MAX_AEAD_KEY_LEN]);
         stored_key[..key.len()].copy_from_slice(key);
         Self {
             cipher,
@@ -63,7 +66,7 @@ impl Aead {
 
             // Retain capacity, not length, so small records after a large one
             // do not need to wipe the entire high-water allocation.
-            let required = plaintext.len() + AEAD_TAG_LEN + 16;
+            let required = plaintext.len() + AEAD_TAG_LEN + AEAD_OUTPUT_SLACK;
             self.staging.resize(required, 0);
             let count = ctx.cipher_update(plaintext, Some(&mut self.staging))?;
             let final_count = ctx.cipher_final(&mut self.staging[count..])?;
@@ -111,7 +114,7 @@ impl Aead {
             let ctx = ctx.as_mut().expect("initialized decryption context");
             ctx.cipher_update(&aad, None)?;
             ctx.set_tag(tag)?;
-            let required = ct_len + 16;
+            let required = ct_len + AEAD_OUTPUT_SLACK;
             self.staging.resize(required, 0);
             let count = ctx.cipher_update(ct, Some(&mut self.staging))?;
             let final_count = ctx.cipher_final(&mut self.staging[count..])?;

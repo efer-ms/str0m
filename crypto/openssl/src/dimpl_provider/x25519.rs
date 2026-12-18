@@ -57,6 +57,8 @@ impl X25519KeyExchange {
     }
 }
 
+const X25519_SHARED_SECRET_LEN: usize = 32;
+
 impl ActiveKeyExchange for X25519KeyExchange {
     fn pub_key(&self) -> &[u8] {
         &self.public_key_bytes
@@ -72,7 +74,7 @@ impl ActiveKeyExchange for X25519KeyExchange {
             .set_peer(&peer_key)
             .map_err(|_| CryptoError::OperationFailed(CryptoOperation::CompleteKeyExchange))?;
 
-        let mut shared_secret = Zeroizing::new([0; 32]);
+        let mut shared_secret = Zeroizing::new([0; X25519_SHARED_SECRET_LEN]);
         let required = deriver
             .len()
             .map_err(|_| CryptoError::OperationFailed(CryptoOperation::CompleteKeyExchange))?;

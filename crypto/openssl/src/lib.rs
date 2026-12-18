@@ -10,6 +10,7 @@ mod dimpl_provider;
 #[cfg_attr(feature = "dimpl", path = "dtls_dimpl.rs")]
 #[cfg_attr(not(feature = "dimpl"), path = "dtls_ossl.rs")]
 mod dtls;
+mod hmac;
 mod sha1;
 mod sha256;
 mod srtp;

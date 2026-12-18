@@ -3,7 +3,7 @@
 use dimpl::crypto::HmacProvider;
 use dimpl::{CryptoError, CryptoOperation};
 
-use openssl::hash::MessageDigest;
+use crate::hmac::{HmacHash, hmac};
 
 #[derive(Debug)]
 pub(super) struct OsslHmacProvider;
@@ -16,24 +16,12 @@ impl HmacProvider for OsslHmacProvider {
         data: &[u8],
         out: &mut [u8],
     ) -> Result<usize, CryptoError> {
-        let pkey = openssl::pkey::PKey::hmac(key)
-            .map_err(|_| CryptoError::OperationFailed(CryptoOperation::ComputeHmac))?;
-        let mut signer = match hash {
-            dimpl::HashAlgorithm::SHA256 => {
-                openssl::sign::Signer::new(MessageDigest::sha256(), &pkey)
-                    .map_err(|_| CryptoError::OperationFailed(CryptoOperation::ComputeHmac))
-            }
-            dimpl::HashAlgorithm::SHA384 => {
-                openssl::sign::Signer::new(MessageDigest::sha384(), &pkey)
-                    .map_err(|_| CryptoError::OperationFailed(CryptoOperation::ComputeHmac))
-            }
-            _ => Err(CryptoError::UnsupportedHmacHash(hash)),
-        }?;
-        signer
-            .update(data)
-            .map_err(|_| CryptoError::OperationFailed(CryptoOperation::ComputeHmac))?;
-        signer
-            .sign(out)
+        let hash = match hash {
+            dimpl::HashAlgorithm::SHA256 => HmacHash::Sha256,
+            dimpl::HashAlgorithm::SHA384 => HmacHash::Sha384,
+            _ => return Err(CryptoError::UnsupportedHmacHash(hash)),
+        };
+        hmac(hash, key, &[data], out)
             .map_err(|_| CryptoError::OperationFailed(CryptoOperation::ComputeHmac))
     }
 }
@@ -82,5 +70,44 @@ mod tests {
             to_hex(&result),
             "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"
         );
+    }
+
+    #[test]
+    fn hmac_sha384_rfc4231_case1() {
+        let mut result = [0; dimpl::HashAlgorithm::SHA384.output_len()];
+        let written = OsslHmacProvider
+            .hmac(
+                dimpl::HashAlgorithm::SHA384,
+                &[0x0b; 20],
+                b"Hi There",
+                &mut result,
+            )
+            .unwrap();
+        assert_eq!(written, result.len());
+        assert_eq!(
+            to_hex(&result),
+            "afd03944d84895626b0825f4ab46907f15f9dadbe4101ec682aa034c7cebc59c\
+             faea9ea9076ede7f4af152e8b2fa9cb6"
+        );
+    }
+
+    #[test]
+    fn hmac_failures_preserve_error_mapping_and_output() {
+        let mut output = [0xa5; 16];
+        let error = OsslHmacProvider
+            .hmac(dimpl::HashAlgorithm::SHA1, b"key", b"data", &mut output)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            CryptoError::UnsupportedHmacHash(dimpl::HashAlgorithm::SHA1)
+        ));
+        let error = OsslHmacProvider
+            .hmac(dimpl::HashAlgorithm::SHA256, b"key", b"data", &mut output)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            CryptoError::OperationFailed(CryptoOperation::ComputeHmac)
+        ));
+        assert_eq!(output, [0xa5; 16]);
     }
 }

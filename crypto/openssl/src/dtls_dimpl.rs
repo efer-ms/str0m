@@ -1,6 +1,7 @@
 //! DTLS implementation using OpenSSL via dimpl.
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use str0m_proto::crypto::dtls::DtlsImplError;
@@ -37,22 +38,7 @@ impl DtlsProvider for OsslDtlsProvider {
             private_key: cert.private_key.clone(),
         };
 
-        // ICE verifies return routability before DTLS, making server cookies redundant.
-        let mut builder = dimpl::Config::builder().use_server_cookie(false);
-        if let Some(mtu) = mtu {
-            builder = builder.mtu(mtu);
-        }
-        if self.is_test() {
-            // We need the DTLS impl to be deterministic for the BWE tests.
-            builder = builder.dangerously_set_rng_seed(42);
-        }
-
-        let config = builder
-            .with_crypto_provider(crate::dimpl_provider::default_provider())
-            .build()
-            .map_err(|e| CryptoError::Other(format!("dimpl config creation failed: {e}")))?;
-
-        let config = Arc::new(config);
+        let config = dtls_config(mtu, self.is_test())?;
         let dtls = match dtls_version {
             DtlsVersion::Dtls12 => dimpl::Dtls::new_12(config, dimpl_cert, now),
             DtlsVersion::Dtls13 => dimpl::Dtls::new_13(config, dimpl_cert, now),
@@ -67,6 +53,74 @@ impl DtlsProvider for OsslDtlsProvider {
         Ok(Box::new(DimplDtlsInstance { dtls }))
     }
 }
+
+fn dtls_config(mtu: Option<usize>, deterministic: bool) -> Result<Arc<dimpl::Config>, CryptoError> {
+    static CACHE: OnceLock<Mutex<ConfigCache>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| Mutex::new(ConfigCache::default()))
+        .lock()
+        .map_err(|_| CryptoError::Other("dimpl config cache lock poisoned".into()))?
+        .get_or_build(mtu, deterministic)
+}
+
+// Config contains no connection RNG, certificates or ephemeral keys.
+#[derive(Default)]
+struct ConfigCache {
+    configs: VecDeque<Arc<dimpl::Config>>,
+    default_mtu: Option<usize>,
+}
+
+impl ConfigCache {
+    fn get_or_build(
+        &mut self,
+        mtu: Option<usize>,
+        deterministic: bool,
+    ) -> Result<Arc<dimpl::Config>, CryptoError> {
+        let rng_seed = deterministic.then_some(TEST_RNG_SEED);
+        if let Some(config) = self.find(mtu.or(self.default_mtu), rng_seed) {
+            return Ok(config);
+        }
+
+        // ICE verifies return routability before DTLS, making server cookies redundant.
+        let mut builder = dimpl::Config::builder().use_server_cookie(false);
+        if let Some(mtu) = mtu {
+            builder = builder.mtu(mtu);
+        }
+        if let Some(seed) = rng_seed {
+            builder = builder.dangerously_set_rng_seed(seed);
+        }
+        // Serialize misses so concurrent connections validate a configuration only once.
+        let config = builder
+            .with_crypto_provider(crate::dimpl_provider::default_provider())
+            .build()
+            .map_err(|e| CryptoError::Other(format!("dimpl config creation failed: {e}")))?;
+        let effective_mtu = config.mtu();
+        if mtu.is_none() {
+            self.default_mtu = Some(effective_mtu);
+        }
+        // Learn the upstream default without hardcoding it, including when an
+        // explicitly requested default MTU was cached before the first None.
+        if let Some(config) = self.find(Some(effective_mtu), rng_seed) {
+            return Ok(config);
+        }
+        let config = Arc::new(config);
+        if self.configs.len() == MAX_CACHED_CONFIGS {
+            self.configs.pop_front();
+        }
+        self.configs.push_back(config.clone());
+        Ok(config)
+    }
+
+    fn find(&self, mtu: Option<usize>, rng_seed: Option<u64>) -> Option<Arc<dimpl::Config>> {
+        self.configs
+            .iter()
+            .find(|config| Some(config.mtu()) == mtu && config.rng_seed() == rng_seed)
+            .cloned()
+    }
+}
+
+const TEST_RNG_SEED: u64 = 42;
+const MAX_CACHED_CONFIGS: usize = 8;
 
 // ============================================================================
 // Dimpl DTLS Instance Wrapper
@@ -123,5 +177,91 @@ impl DtlsInstance for DimplDtlsInstance {
 
     fn close(&mut self) -> Result<(), DtlsImplError> {
         self.dtls.close()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_cache_reuses_effective_mtu_and_separates_test_mode() {
+        let mut cache = ConfigCache::default();
+        let default = cache.get_or_build(None, false).unwrap();
+        assert!(Arc::ptr_eq(
+            &default,
+            &cache.get_or_build(None, false).unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &default,
+            &cache.get_or_build(Some(default.mtu()), false).unwrap()
+        ));
+        assert_eq!(default.rng_seed(), None);
+        assert!(!default.use_server_cookie());
+        let deterministic = cache.get_or_build(None, true).unwrap();
+        assert!(!Arc::ptr_eq(&default, &deterministic));
+        assert_eq!(deterministic.rng_seed(), Some(TEST_RNG_SEED));
+        let different_mtu = cache.get_or_build(Some(default.mtu() + 1), false).unwrap();
+        assert_eq!(different_mtu.mtu(), default.mtu() + 1);
+        assert!(!Arc::ptr_eq(&default, &different_mtu));
+
+        let mut explicit_first = ConfigCache::default();
+        let explicit = explicit_first
+            .get_or_build(Some(default.mtu()), false)
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            &explicit,
+            &explicit_first.get_or_build(None, false).unwrap()
+        ));
+        assert_eq!(explicit_first.configs.len(), 1);
+    }
+
+    #[test]
+    fn config_cache_evicts_without_invalidating_live_configs() {
+        let mut cache = ConfigCache::default();
+        let first = cache.get_or_build(None, false).unwrap();
+        for offset in 1..=MAX_CACHED_CONFIGS {
+            cache
+                .get_or_build(Some(first.mtu() + offset), false)
+                .unwrap();
+        }
+        assert_eq!(cache.configs.len(), MAX_CACHED_CONFIGS);
+        let replacement = cache.get_or_build(None, false).unwrap();
+        assert!(!Arc::ptr_eq(&first, &replacement));
+        assert_eq!(first.mtu(), replacement.mtu());
+        assert_eq!(cache.configs.len(), MAX_CACHED_CONFIGS);
+    }
+
+    #[test]
+    fn config_cache_does_not_cache_failed_builds() {
+        let mut cache = ConfigCache::default();
+        for _ in 0..2 {
+            let error = cache.get_or_build(Some(0), false).unwrap_err();
+            assert!(error.to_string().contains("dimpl config creation failed"));
+            assert!(cache.configs.is_empty());
+            assert!(cache.default_mtu.is_none());
+        }
+        assert!(cache.get_or_build(None, false).is_ok());
+    }
+
+    #[test]
+    fn config_cache_shares_concurrent_initialization() {
+        let cache = Mutex::new(ConfigCache::default());
+        let barrier = std::sync::Barrier::new(4);
+        let configs = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        cache.lock().unwrap().get_or_build(None, false).unwrap()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert!(configs.iter().all(|c| Arc::ptr_eq(c, &configs[0])));
     }
 }

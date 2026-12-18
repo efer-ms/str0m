@@ -36,6 +36,14 @@ If these operations are unavailable (for example, in a `no-ml-kem` build), or wh
 built against OpenSSL older than 3.0, the backend offers only classical groups.
 Classical groups also remain available for older peers and DTLS 1.2.
 
+Validated dimpl configurations are reused from a synchronized, process-wide cache
+of up to eight MTU/test-mode combinations, avoiding repeated crypto self-tests
+during connection setup. Eviction does not affect existing connections. Configure
+OpenSSL providers and default properties consistently across threads before the
+first connection and keep them unchanged afterward; cached configurations are not
+revalidated when provider settings change. Certificates, connection RNGs and
+ephemeral keys are never shared through this cache, and failed builds are not cached.
+
 To use the system SymCrypt provider, build with `openssl-dimpl` without `vendored`,
 link against the system OpenSSL, and ensure the provider is activated through the
 OpenSSL configuration loaded by the application. The presence of an algorithm in
@@ -52,6 +60,11 @@ every operation. Hash contexts retain incremental digest state and finalize
 cloned snapshots. ECDSA signatures and classical shared secrets use bounded
 temporary buffers, with shared secrets zeroized after copying to the caller.
 These optimizations do not change the crypto provider traits or wire formats.
+
+Shared SHA-1 hashing checks OpenSSL errors instead of using the unchecked one-shot
+SHA-1 API. HMAC uses provider-aware `EVP_MAC` on OpenSSL 3 and retains the
+`PKey`/`Signer` implementation on older versions. Multipart input is processed
+incrementally, and caller output is updated only after a successful operation.
 
 **FIPS note:** X25519MLKEM768 is also enabled with `fips140`. Although ML-KEM is
 standardized in FIPS 203, its X25519 component is not a FIPS-approved key exchange,
