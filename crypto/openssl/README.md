@@ -43,6 +43,7 @@ OpenSSL providers and default properties consistently across threads before the
 first connection and keep them unchanged afterward; cached configurations are not
 revalidated when provider settings change. Certificates, connection RNGs and
 ephemeral keys are never shared through this cache, and failed builds are not cached.
+A panic while building a configuration does not disable the cache.
 
 To use the system SymCrypt provider, build with `openssl-dimpl` without `vendored`,
 link against the system OpenSSL, and ensure the provider is activated through the
@@ -52,13 +53,17 @@ work in the application's provider configuration.
 ChaCha20 cipher suites are omitted when the system OpenSSL is built without
 ChaCha20 support, as on Azure Linux 3; AES-GCM suites remain available.
 
-The dimpl backend reuses per-key, direction-specific AEAD contexts and staging
-storage across records. Each record resets its nonce, AAD and authentication tag;
-failed operations discard their context before the next record. Decryption only
-updates caller buffers after authentication, and staging storage is wiped after
-every operation. Hash contexts retain incremental digest state and finalize
-cloned snapshots. ECDSA signatures and classical shared secrets use bounded
-temporary buffers, with shared secrets zeroized after copying to the caller.
+The dimpl backend reuses per-key, direction-specific AEAD contexts across records
+and encrypts and decrypts records in place. Each record resets its nonce, AAD and
+authentication tag; failed operations discard their context before the next record.
+GCM and ChaCha20-Poly1305 transform data with a keystream that depends only on the
+key and nonce, so a failed operation reapplies it to restore the caller's original
+bytes and never exposes unauthenticated plaintext. DTLS 1.3 record-number masks
+re-key a cached per-thread cipher context instead of creating one per record.
+On OpenSSL 3, ECDHE keys are generated and imported as provider-native keys. Hash
+contexts retain incremental digest state and finalize cloned snapshots. ECDSA
+signatures and classical shared secrets use bounded temporary buffers, with
+shared secrets zeroized after copying to the caller.
 These optimizations do not change the crypto provider traits or wire formats.
 
 Shared SHA-1 hashing checks OpenSSL errors instead of using the unchecked one-shot

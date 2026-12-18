@@ -1,7 +1,7 @@
 //! DTLS implementation using OpenSSL via dimpl.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
 use str0m_proto::crypto::dtls::DtlsImplError;
@@ -56,11 +56,14 @@ impl DtlsProvider for OsslDtlsProvider {
 
 fn dtls_config(mtu: Option<usize>, deterministic: bool) -> Result<Arc<dimpl::Config>, CryptoError> {
     static CACHE: OnceLock<Mutex<ConfigCache>> = OnceLock::new();
-    CACHE
-        .get_or_init(|| Mutex::new(ConfigCache::default()))
-        .lock()
-        .map_err(|_| CryptoError::Other("dimpl config cache lock poisoned".into()))?
-        .get_or_build(mtu, deterministic)
+    let cache = CACHE.get_or_init(|| Mutex::new(ConfigCache::default()));
+    lock_cache(cache).get_or_build(mtu, deterministic)
+}
+
+fn lock_cache(cache: &Mutex<ConfigCache>) -> MutexGuard<'_, ConfigCache> {
+    // The cache only changes after a successful build, so a panic during
+    // validation cannot leave it inconsistent.
+    cache.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 // Config contains no connection RNG, certificates or ephemeral keys.
@@ -263,5 +266,18 @@ mod tests {
                 .collect::<Vec<_>>()
         });
         assert!(configs.iter().all(|c| Arc::ptr_eq(c, &configs[0])));
+    }
+
+    #[test]
+    fn config_cache_recovers_after_panicking_build() {
+        let cache = Mutex::new(ConfigCache::default());
+        let cached = cache.lock().unwrap().get_or_build(None, false).unwrap();
+        let poisoned = std::panic::catch_unwind(|| {
+            let _guard = cache.lock().unwrap();
+            panic!("simulated provider panic during validation");
+        });
+        assert!(poisoned.is_err() && cache.is_poisoned());
+        let reused = lock_cache(&cache).get_or_build(None, false).unwrap();
+        assert!(Arc::ptr_eq(&cached, &reused));
     }
 }

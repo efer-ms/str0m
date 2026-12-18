@@ -4,28 +4,28 @@ use dimpl::crypto::SupportedDtls12CipherSuite;
 use dimpl::crypto::SupportedDtls13CipherSuite;
 use dimpl::crypto::{Aad, Cipher, Dtls12CipherSuite, HashAlgorithm, Nonce};
 use dimpl::crypto::{Buf, Dtls13CipherSuite, TmpBuf};
+use std::cell::Cell;
+
 use dimpl::{CryptoError, CryptoOperation};
 
 use openssl::cipher::CipherRef;
-use openssl::cipher_ctx::CipherCtx;
+use openssl::cipher_ctx::{CipherCtx, CipherCtxRef};
 use zeroize::{Zeroize, Zeroizing};
 
 const AEAD_TAG_LEN: usize = 16;
 const MAX_AEAD_KEY_LEN: usize = 256 / 8;
-// Reserve one AES block for OpenSSL's update/final output requirements.
-const AEAD_OUTPUT_SLACK: usize = 16;
 
 // ============================================================================
 // Shared AEAD helpers
 // ============================================================================
 
+/// GCM or ChaCha20-Poly1305 AEAD that transforms records in place.
 pub(super) struct Aead {
     cipher: fn() -> &'static CipherRef,
     key: Zeroizing<[u8; MAX_AEAD_KEY_LEN]>,
     key_len: usize,
     encrypt_ctx: Option<CipherCtx>,
     decrypt_ctx: Option<CipherCtx>,
-    staging: Zeroizing<Vec<u8>>,
 }
 
 impl Aead {
@@ -38,7 +38,6 @@ impl Aead {
             key_len: key.len(),
             encrypt_ctx: None,
             decrypt_ctx: None,
-            staging: Zeroizing::new(Vec::new()),
         }
     }
 
@@ -48,40 +47,27 @@ impl Aead {
         aad: Aad,
         nonce: Nonce,
     ) -> Result<(), CryptoError> {
+        let pt_len = plaintext.len();
+        plaintext.resize(pt_len + AEAD_TAG_LEN, 0);
         let mut ctx = self.encrypt_ctx.take();
+        let mut transformed = false;
         let result = (|| {
-            if let Some(ctx) = &mut ctx {
-                ctx.encrypt_init(None, None, Some(&nonce))?;
-            } else {
-                let mut new_ctx = CipherCtx::new()?;
-                new_ctx.encrypt_init(
-                    Some((self.cipher)()),
-                    Some(&self.key[..self.key_len]),
-                    Some(&nonce),
-                )?;
-                ctx = Some(new_ctx);
-            }
-            let ctx = ctx.as_mut().expect("initialized encryption context");
+            let ctx = self.init_ctx(&mut ctx, Direction::Encrypt, &nonce)?;
             ctx.cipher_update(&aad, None)?;
-
-            // Retain capacity, not length, so small records after a large one
-            // do not need to wipe the entire high-water allocation.
-            let required = plaintext.len() + AEAD_TAG_LEN + AEAD_OUTPUT_SLACK;
-            self.staging.resize(required, 0);
-            let count = ctx.cipher_update(plaintext, Some(&mut self.staging))?;
-            let final_count = ctx.cipher_final(&mut self.staging[count..])?;
-            let ct_len = count + final_count;
-            ctx.tag(&mut self.staging[ct_len..ct_len + AEAD_TAG_LEN])?;
-            plaintext.clear();
-            plaintext.extend_from_slice(&self.staging[..ct_len + AEAD_TAG_LEN]);
-            Ok::<_, openssl::error::ErrorStack>(())
+            let (data, tag) = plaintext.split_at_mut(pt_len);
+            transform_in_place(ctx, data)?;
+            transformed = true;
+            ctx.cipher_final(&mut [])?;
+            ctx.tag(tag)
         })();
-        self.staging.as_mut_slice().zeroize();
         if result.is_ok() {
             self.encrypt_ctx = ctx;
+            return Ok(());
         }
-        // Any failed operation drops its context, so recovery always starts fresh.
-        result.map_err(|_| CryptoError::OperationFailed(CryptoOperation::Encrypt))
+        // A failed operation drops its context, so recovery always starts fresh.
+        plaintext.resize(pt_len, 0);
+        self.restore(transformed, &nonce, plaintext);
+        Err(CryptoError::OperationFailed(CryptoOperation::Encrypt))
     }
 
     pub(super) fn decrypt(
@@ -97,39 +83,95 @@ impl Aead {
             });
         }
         let ct_len = ciphertext.len() - AEAD_TAG_LEN;
+        let (data, tag) = ciphertext.as_mut().split_at_mut(ct_len);
         let mut ctx = self.decrypt_ctx.take();
+        let mut transformed = false;
         let result = (|| {
-            let (ct, tag) = ciphertext.as_ref().split_at(ct_len);
-            if let Some(ctx) = &mut ctx {
-                ctx.decrypt_init(None, None, Some(&nonce))?;
-            } else {
-                let mut new_ctx = CipherCtx::new()?;
-                new_ctx.decrypt_init(
-                    Some((self.cipher)()),
-                    Some(&self.key[..self.key_len]),
-                    Some(&nonce),
-                )?;
-                ctx = Some(new_ctx);
-            }
-            let ctx = ctx.as_mut().expect("initialized decryption context");
+            let ctx = self.init_ctx(&mut ctx, Direction::Decrypt, &nonce)?;
             ctx.cipher_update(&aad, None)?;
             ctx.set_tag(tag)?;
-            let required = ct_len + AEAD_OUTPUT_SLACK;
-            self.staging.resize(required, 0);
-            let count = ctx.cipher_update(ct, Some(&mut self.staging))?;
-            let final_count = ctx.cipher_final(&mut self.staging[count..])?;
-            let pt_len = count + final_count;
-            // Authentication must succeed before the caller's ciphertext changes.
-            ciphertext.truncate(pt_len);
-            ciphertext.as_mut().copy_from_slice(&self.staging[..pt_len]);
-            Ok::<_, openssl::error::ErrorStack>(())
+            transform_in_place(ctx, data)?;
+            transformed = true;
+            ctx.cipher_final(&mut [])
         })();
-        self.staging.as_mut_slice().zeroize();
         if result.is_ok() {
             self.decrypt_ctx = ctx;
+            ciphertext.truncate(ct_len);
+            return Ok(());
         }
-        result.map_err(|_| CryptoError::OperationFailed(CryptoOperation::Decrypt))
+        // Unauthenticated plaintext must never remain visible to the caller.
+        self.restore(transformed, &nonce, data);
+        Err(CryptoError::OperationFailed(CryptoOperation::Decrypt))
     }
+
+    fn init_ctx<'a>(
+        &self,
+        ctx: &'a mut Option<CipherCtx>,
+        direction: Direction,
+        nonce: &Nonce,
+    ) -> Result<&'a mut CipherCtxRef, openssl::error::ErrorStack> {
+        if let Some(ctx) = ctx {
+            direction.init(ctx, None, None, nonce)?;
+            return Ok(ctx);
+        }
+        let mut new_ctx = CipherCtx::new()?;
+        let key = &self.key[..self.key_len];
+        direction.init(&mut new_ctx, Some((self.cipher)()), Some(key), nonce)?;
+        Ok(ctx.insert(new_ctx))
+    }
+
+    /// Reverses a completed in-place transform after a failed operation.
+    ///
+    /// GCM and ChaCha20-Poly1305 XOR data with a keystream that depends only on
+    /// the key and nonce, so applying it again restores the original bytes.
+    fn restore(&self, transformed: bool, nonce: &Nonce, data: &mut [u8]) {
+        if !transformed {
+            return;
+        }
+        let restored = (|| {
+            let mut ctx = CipherCtx::new()?;
+            let key = &self.key[..self.key_len];
+            ctx.encrypt_init(Some((self.cipher)()), Some(key), Some(nonce))?;
+            transform_in_place(&mut ctx, data)
+        })();
+        if restored.is_err() {
+            data.zeroize();
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Direction {
+    Encrypt,
+    Decrypt,
+}
+
+impl Direction {
+    fn init(
+        self,
+        ctx: &mut CipherCtxRef,
+        cipher: Option<&CipherRef>,
+        key: Option<&[u8]>,
+        nonce: &Nonce,
+    ) -> Result<(), openssl::error::ErrorStack> {
+        match self {
+            Self::Encrypt => ctx.encrypt_init(cipher, key, Some(nonce)),
+            Self::Decrypt => ctx.decrypt_init(cipher, key, Some(nonce)),
+        }
+    }
+}
+
+fn transform_in_place(
+    ctx: &mut CipherCtxRef,
+    data: &mut [u8],
+) -> Result<(), openssl::error::ErrorStack> {
+    let len = data.len();
+    // Stream-mode AEADs emit exactly as many bytes as they consume.
+    let written = ctx.cipher_update_inplace(data, len)?;
+    if written != len {
+        return Err(openssl::error::ErrorStack::get());
+    }
+    Ok(())
 }
 
 // ============================================================================
@@ -330,33 +372,81 @@ pub(super) static ALL_DTLS13_CIPHER_SUITES: &[&dyn SupportedDtls13CipherSuite] =
 
 /// AES-ECB single block encryption for record number protection.
 fn aes_ecb_encrypt(key: &[u8], input: &[u8; 16]) -> [u8; 16] {
-    let cipher = match key.len() {
-        16 => openssl::cipher::Cipher::aes_128_ecb(),
-        32 => openssl::cipher::Cipher::aes_256_ecb(),
+    let mask_cipher = match key.len() {
+        16 => SnMaskCipher::Aes128Ecb,
+        32 => SnMaskCipher::Aes256Ecb,
         n => panic!("aes_ecb_encrypt: invalid AES key length {n} (expected 16 or 32)"),
     };
+    sn_mask(mask_cipher, key, None, input)
+}
 
-    let mut ctx = CipherCtx::new().expect("CipherCtx::new");
-    ctx.encrypt_init(Some(cipher), Some(key), None)
-        .expect("encrypt_init");
-    ctx.set_padding(false);
+#[derive(Clone, Copy)]
+pub(super) enum SnMaskCipher {
+    Aes128Ecb,
+    Aes256Ecb,
+    #[cfg(not(any(feature = "fips140", osslconf = "OPENSSL_NO_CHACHA")))]
+    ChaCha20,
+}
 
-    let mut output = [0u8; 32]; // Extra space for block cipher
-    let count = ctx
-        .cipher_update(input, Some(&mut output))
-        .expect("cipher_update");
-    let final_count = ctx
-        .cipher_final(&mut output[count..])
-        .expect("cipher_final");
-    debug_assert_eq!(
-        count + final_count,
-        16,
-        "AES-ECB should produce exactly one block"
-    );
+impl SnMaskCipher {
+    const COUNT: usize = 3;
 
-    let mut result = [0u8; 16];
-    result.copy_from_slice(&output[..16]);
-    result
+    fn cipher(self) -> &'static CipherRef {
+        match self {
+            Self::Aes128Ecb => openssl::cipher::Cipher::aes_128_ecb(),
+            Self::Aes256Ecb => openssl::cipher::Cipher::aes_256_ecb(),
+            #[cfg(not(any(feature = "fips140", osslconf = "OPENSSL_NO_CHACHA")))]
+            Self::ChaCha20 => openssl::cipher::Cipher::chacha20(),
+        }
+    }
+}
+
+const SN_MASK_LEN: usize = 16;
+
+/// Computes a DTLS 1.3 record number mask with a per-thread cipher context.
+///
+/// Each record re-keys the cached context instead of allocating and fetching a
+/// new one. Freeing the context cleanses its key schedule.
+pub(super) fn sn_mask(
+    mask_cipher: SnMaskCipher,
+    key: &[u8],
+    iv: Option<&[u8]>,
+    input: &[u8; SN_MASK_LEN],
+) -> [u8; SN_MASK_LEN] {
+    thread_local! {
+        static CONTEXTS: [Cell<Option<CipherCtx>>; SnMaskCipher::COUNT] = Default::default();
+    }
+    CONTEXTS.with(|contexts| {
+        let slot = &contexts[mask_cipher as usize];
+        // Taking the context means a panic below drops it rather than caching a
+        // partially initialized state.
+        let mut ctx = match slot.take() {
+            Some(ctx) => ctx,
+            None => {
+                let mut ctx = CipherCtx::new().expect("CipherCtx::new");
+                ctx.encrypt_init(Some(mask_cipher.cipher()), None, None)
+                    .expect("encrypt_init cipher");
+                ctx
+            }
+        };
+        ctx.encrypt_init(None, Some(key), iv)
+            .expect("encrypt_init key");
+        ctx.set_padding(false);
+
+        // OpenSSL requires one block of slack for block-cipher update and final.
+        let mut output = [0u8; 2 * SN_MASK_LEN];
+        let count = ctx
+            .cipher_update(input, Some(&mut output))
+            .expect("cipher_update");
+        let final_count = ctx
+            .cipher_final(&mut output[count..])
+            .expect("cipher_final");
+        assert_eq!(count + final_count, SN_MASK_LEN, "mask is one block");
+        slot.set(Some(ctx));
+        let mut mask = [0u8; SN_MASK_LEN];
+        mask.copy_from_slice(&output[..SN_MASK_LEN]);
+        mask
+    })
 }
 
 #[cfg(test)]
@@ -395,7 +485,6 @@ mod tests {
         let mut aead = Aead::new(cipher, key);
         let mut encrypt_ctx = std::ptr::null_mut();
         let mut decrypt_ctx = std::ptr::null_mut();
-        let mut staging = std::ptr::null();
         for (index, size) in [2048, 0, 1, 16, 1200, 3, 0].into_iter().enumerate() {
             let nonce = Nonce([index as u8; 12]);
             let aad = Aad([index as u8; 13].into());
@@ -419,18 +508,14 @@ mod tests {
             let mut ciphertext = TmpBuf::new(&mut backing);
             aead.decrypt(&mut ciphertext, aad, nonce).unwrap();
             assert_eq!(ciphertext.as_ref(), plaintext);
-            assert!(aead.staging.iter().all(|&b| b == 0));
             let current_encrypt = aead.encrypt_ctx.as_ref().unwrap().as_ptr();
             let current_decrypt = aead.decrypt_ctx.as_ref().unwrap().as_ptr();
-            let current_staging = aead.staging.as_ptr();
             if index != 0 {
                 assert_eq!(current_encrypt, encrypt_ctx);
                 assert_eq!(current_decrypt, decrypt_ctx);
-                assert_eq!(current_staging, staging);
             }
             encrypt_ctx = current_encrypt;
             decrypt_ctx = current_decrypt;
-            staging = current_staging;
         }
 
         let nonce = Nonce([0xff; 12]);
@@ -454,7 +539,6 @@ mod tests {
             assert_eq!(ciphertext.as_ref(), saved);
             assert!(aead.decrypt_ctx.is_none());
             assert_eq!(aead.encrypt_ctx.as_ref().unwrap().as_ptr(), encrypt_ctx);
-            assert!(aead.staging.iter().all(|&b| b == 0));
             let mut valid = record.as_ref().to_vec();
             let mut ciphertext = TmpBuf::new(&mut valid);
             aead.decrypt(&mut ciphertext, aad.clone(), nonce).unwrap();
@@ -462,7 +546,6 @@ mod tests {
                 ciphertext.as_ref(),
                 b"must remain hidden until authentication"
             );
-            assert!(aead.staging.iter().all(|&b| b == 0));
         }
         let retained_ctx = aead.decrypt_ctx.as_ref().unwrap().as_ptr();
         let mut short = [0x55; AEAD_TAG_LEN - 1];
@@ -674,6 +757,36 @@ mod tests {
 
         let result = aes_ecb_encrypt(&key, &input);
         assert_eq!(&result[..], &expected[..]);
+    }
+
+    #[test]
+    fn sn_mask_contexts_rekey_between_keys_and_ciphers() {
+        fn reference(cipher: openssl::symm::Cipher, key: &[u8], iv: Option<&[u8]>) -> Vec<u8> {
+            let mut crypter =
+                openssl::symm::Crypter::new(cipher, openssl::symm::Mode::Encrypt, key, iv).unwrap();
+            crypter.pad(false);
+            let mut out = vec![0; 32];
+            let count = crypter.update(&[0x5a; 16], &mut out).unwrap();
+            let final_count = crypter.finalize(&mut out[count..]).unwrap();
+            out.truncate(count + final_count);
+            out
+        }
+        let sample = [0x5a; 16];
+        for key in [[0x11; 32], [0x22; 32], [0x11; 32]] {
+            let aes128 = aes_ecb_encrypt(&key[..16], &sample);
+            let aes256 = aes_ecb_encrypt(&key, &sample);
+            let expected128 = reference(openssl::symm::Cipher::aes_128_ecb(), &key[..16], None);
+            let expected256 = reference(openssl::symm::Cipher::aes_256_ecb(), &key, None);
+            assert_eq!(aes128[..], expected128[..]);
+            assert_eq!(aes256[..], expected256[..]);
+            #[cfg(not(any(feature = "fips140", osslconf = "OPENSSL_NO_CHACHA")))]
+            {
+                let iv = [key[0] ^ 0x80; 16];
+                let chacha = sn_mask(SnMaskCipher::ChaCha20, &key, Some(&iv), &sample);
+                let expected = reference(openssl::symm::Cipher::chacha20(), &key, Some(&iv));
+                assert_eq!(chacha[..], expected[..]);
+            }
+        }
     }
 
     /// SN encryption for DTLS 1.3 cipher suites should be deterministic.
