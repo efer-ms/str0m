@@ -1,7 +1,7 @@
 #![allow(clippy::unusual_byte_groupings)]
 
 mod header;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 pub use header::{RtcpHeader, RtcpType};
 
@@ -283,59 +283,86 @@ impl Rtcp {
     }
 
     fn pack(feedback: &mut VecDeque<Self>, mut word_capacity: usize) {
-        // Index into feedback of item we are to pack into.
-        let mut i = 0;
         let len = feedback.len();
 
-        // Need at least on feedback to pack into, and one to take from.
+        // Need at least one feedback to pack into, and one to take from.
         if len < 2 {
             return;
         }
 
         // SenderReport/ReceiveReport first for SRTCP.
-        feedback.make_contiguous().sort_by_key(Self::order_no);
+        let slice = feedback.make_contiguous();
+        if !slice.is_sorted_by_key(Self::order_no) {
+            slice.sort_by_key(Self::order_no);
+        }
 
-        'outer: loop {
-            // If we reach last element, there is no more packing to do.
-            if i == len - 1 {
-                break;
+        // ReceiverReports are the only cross-type donors (they also merge into SenderReports).
+        let rr_start = slice.partition_point(|f| f.order_no() < 1);
+        let rr_end = rr_start + slice[rr_start..].partition_point(|f| f.order_no() == 1);
+        let mut rr_cursor = rr_start;
+        let mut same_cursor = 0usize;
+        let mut nack_chain: Option<(usize, Vec<usize>)> = None;
+
+        for i in 0..len {
+            let (head, tail) = slice.split_at_mut(i + 1);
+            let fb_a = &mut head[i];
+
+            if fb_a.is_empty() {
+                continue;
             }
-
-            let (pack_into, pack_from) = feedback.make_contiguous().split_at_mut(i + 1);
-            let fb_a = pack_into.last_mut().unwrap();
 
             // abort if fb_a won't fit in the spare capacity.
             if word_capacity < fb_a.length_words() {
-                break 'outer;
+                break;
             }
 
-            // if we manage to merge anything into fb_a.
-            let mut any_change = false;
-
-            // fb_b goes from the item _after_ i
-            for fb_b in pack_from {
-                // if fb_a is full (or empty), we don't want to move any more elements into fb_a.
-                if fb_a.is_full() || fb_a.is_empty() {
-                    break;
+            if !fb_a.is_full() {
+                match fb_a {
+                    Rtcp::SenderReport(_) | Rtcp::ReceiverReport(_) => {
+                        rr_cursor = rr_cursor.max(i + 1);
+                        merge_range(fb_a, tail, i + 1, &mut rr_cursor, rr_end, word_capacity, 6);
+                    }
+                    Rtcp::Nack(_) => {
+                        let (nack_start, next) =
+                            nack_chain.get_or_insert_with(|| build_nack_chain(fb_a, tail, i));
+                        let mut j = next[i - *nack_start];
+                        while j != usize::MAX && !fb_a.is_full() {
+                            let capacity = word_capacity - fb_a.length_words();
+                            if capacity < 1 {
+                                break;
+                            }
+                            let fb_b = &mut tail[j - (i + 1)];
+                            if !fb_b.is_empty() {
+                                fb_a.merge(fb_b, capacity);
+                            }
+                            j = next[j - *nack_start];
+                        }
+                    }
+                    Rtcp::SourceDescription(_) | Rtcp::Fir(_) | Rtcp::Goodbye(_) => {
+                        let min_words = match fb_a {
+                            Rtcp::SourceDescription(_) | Rtcp::Fir(_) => 2,
+                            _ => 1,
+                        };
+                        let order = fb_a.order_no();
+                        same_cursor = same_cursor.max(i + 1);
+                        let end = same_cursor
+                            + tail[same_cursor - (i + 1)..]
+                                .partition_point(|f| f.order_no() == order);
+                        merge_range(
+                            fb_a,
+                            tail,
+                            i + 1,
+                            &mut same_cursor,
+                            end,
+                            word_capacity,
+                            min_words,
+                        );
+                    }
+                    _ => {}
                 }
-
-                // abort if fb_a won't fit in the spare capacity.
-                if word_capacity < fb_a.length_words() {
-                    break 'outer;
-                }
-
-                // amount of capacity (in words) left to fill.
-                let capacity = word_capacity - fb_a.length_words();
-
-                // attempt to merge some elements into fb_a from fb_b.
-                let did_merge = fb_a.merge(fb_b, capacity);
-                any_change |= did_merge;
             }
 
-            if !any_change {
-                word_capacity -= fb_a.length_words();
-                i += 1;
-            }
+            word_capacity -= fb_a.length_words();
         }
 
         // Prune empty.
@@ -364,6 +391,60 @@ impl Rtcp {
             Goodbye(_) => 11,
         }
     }
+}
+
+fn merge_range(
+    fb_a: &mut Rtcp,
+    tail: &mut [Rtcp],
+    tail_offset: usize,
+    cursor: &mut usize,
+    end: usize,
+    word_capacity: usize,
+    min_item_words: usize,
+) {
+    for j in *cursor..end {
+        if fb_a.is_full() {
+            break;
+        }
+        let capacity = word_capacity - fb_a.length_words();
+        if capacity < min_item_words {
+            break;
+        }
+        let fb_b = &mut tail[j - tail_offset];
+        if fb_b.is_empty() {
+            if j == *cursor {
+                *cursor = j + 1;
+            }
+            continue;
+        }
+        if fb_a.merge(fb_b, capacity) && fb_b.is_empty() && j == *cursor {
+            *cursor = j + 1;
+        }
+    }
+}
+
+/// Build a next-index chain linking NACKs with the same media SSRC inside the
+/// contiguous NACK bucket starting at `nack_start`, preserving first-seen order.
+fn build_nack_chain(first: &Rtcp, tail: &[Rtcp], nack_start: usize) -> (usize, Vec<usize>) {
+    let tail_len = tail.partition_point(|f| matches!(f, Rtcp::Nack(_)));
+    let total = 1 + tail_len;
+    let mut next = vec![usize::MAX; total];
+    let mut last_for_ssrc: HashMap<Ssrc, usize> = HashMap::new();
+
+    if let Rtcp::Nack(n) = first {
+        last_for_ssrc.insert(n.ssrc, 0);
+    }
+    for (k, item) in tail[..tail_len].iter().enumerate() {
+        let Rtcp::Nack(n) = item else {
+            break;
+        };
+        let pos = k + 1;
+        if let Some(prev) = last_for_ssrc.insert(n.ssrc, pos) {
+            next[prev] = nack_start + pos;
+        }
+    }
+
+    (nack_start, next)
 }
 
 impl RtcpPacket for Rtcp {
@@ -740,5 +821,185 @@ mod test {
             parsed.clear();
             Rtcp::read_packet(t, &mut parsed);
         }
+    }
+
+    #[test]
+    fn pack_prunes_empty_rr_alongside_xr() {
+        let mut queue = VecDeque::new();
+        queue.push_back(Rtcp::ReceiverReport(ReceiverReport {
+            sender_ssrc: 1.into(),
+            reports: ReportList::new(),
+        }));
+        queue.push_back(Rtcp::ExtendedReport(ExtendedReport {
+            ssrc: 1.into(),
+            blocks: vec![ReportBlock::Rrtr(Rrtr {
+                ntp_time: SystemTime::now(),
+            })],
+        }));
+
+        let mut buf = vec![0u8; 256];
+        let mut emitted = vec![];
+        let written = Rtcp::write_packet(&mut queue, &mut buf, |fb| emitted.push(fb));
+        assert!(queue.is_empty());
+        assert_eq!(emitted.len(), 1);
+        assert!(matches!(emitted[0], Rtcp::ExtendedReport(_)));
+        assert_eq!(written, emitted[0].length_words() * 4);
+    }
+
+    #[test]
+    fn pack_exact_fit_merged_rr_and_sdes() {
+        let mut queue = VecDeque::new();
+        queue.push_back(rr(1));
+        queue.push_back(rr(2));
+        for ssrc in [10u32, 11] {
+            queue.push_back(Rtcp::SourceDescription(Descriptions {
+                reports: Box::new(
+                    Sdes {
+                        ssrc: ssrc.into(),
+                        values: (SdesType::CNAME, "cname".into()).into(),
+                    }
+                    .into(),
+                ),
+            }));
+        }
+
+        // Merged 2-block RR = 56B (14 words), merged 2-chunk SDES = 28B (7 words) -> 84B exact fit.
+        let mut buf = vec![0u8; 84];
+        let written = Rtcp::write_packet(&mut queue, &mut buf, |_| {});
+        assert_eq!(written, 84);
+        assert!(queue.is_empty());
+
+        let mut parsed = VecDeque::new();
+        Rtcp::read_packet(&buf[..written], &mut parsed);
+        assert_eq!(parsed.len(), 2);
+        match (&parsed[0], &parsed[1]) {
+            (Rtcp::ReceiverReport(rr), Rtcp::SourceDescription(sdes)) => {
+                assert_eq!(rr.reports.len(), 2);
+                assert_eq!(sdes.reports.len(), 2);
+            }
+            other => panic!("expected merged RR + SDES, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pack_mixed_nacks_rr_budget_and_large_sr_sdes_burst() {
+        use std::collections::HashSet;
+
+        let now = SystemTime::now();
+
+        // Interleaved NACKs for two SSRCs must merge only matching SSRCs and keep order.
+        let mut nacks = VecDeque::new();
+        nacks.push_back(Rtcp::Nack(Nack {
+            sender_ssrc: 1.into(),
+            ssrc: 20.into(),
+            reports: NackEntry { pid: 100, blp: 0 }.into(),
+        }));
+        nacks.push_back(Rtcp::Nack(Nack {
+            sender_ssrc: 1.into(),
+            ssrc: 10.into(),
+            reports: NackEntry { pid: 200, blp: 0 }.into(),
+        }));
+        nacks.push_back(Rtcp::Nack(Nack {
+            sender_ssrc: 1.into(),
+            ssrc: 20.into(),
+            reports: NackEntry { pid: 105, blp: 0 }.into(),
+        }));
+        Rtcp::pack(&mut nacks, 300);
+        assert_eq!(nacks.len(), 2);
+        match (&nacks[0], &nacks[1]) {
+            (Rtcp::Nack(a), Rtcp::Nack(b)) => {
+                assert_eq!(a.ssrc, 20.into());
+                assert_eq!(a.reports.len(), 2);
+                assert_eq!(b.ssrc, 10.into());
+                assert_eq!(b.reports.len(), 1);
+            }
+            _ => panic!("expected two merged NACKs"),
+        }
+
+        // Distinct-SSRC NACK burst must drain completely without losing or reordering SSRCs.
+        let mut distinct_nacks: VecDeque<Rtcp> = (0..1024u32)
+            .map(|i| {
+                Rtcp::Nack(Nack {
+                    sender_ssrc: 1.into(),
+                    ssrc: (5000 + i).into(),
+                    reports: NackEntry {
+                        pid: i as u16,
+                        blp: 0,
+                    }
+                    .into(),
+                })
+            })
+            .collect();
+        let mut buf = vec![0u8; 1140];
+        let mut nack_ssrcs = Vec::with_capacity(1024);
+        while !distinct_nacks.is_empty() {
+            let len = Rtcp::write_packet(&mut distinct_nacks, &mut buf, |fb| {
+                if let Rtcp::Nack(n) = fb {
+                    nack_ssrcs.push(*n.ssrc);
+                }
+            });
+            assert!(len > 0 && len <= buf.len());
+        }
+        let expected_nacks: Vec<u32> = (5000..6024).collect();
+        assert_eq!(nack_ssrcs, expected_nacks);
+
+        // Large one-block RR burst under 285-word budget (leaves 5 words < 6 per report).
+        let mut rrs: VecDeque<Rtcp> = (0..500u32).map(rr).collect();
+        let mut rr_ssrcs = HashSet::new();
+        while !rrs.is_empty() {
+            let len = Rtcp::write_packet(&mut rrs, &mut buf, |fb| {
+                if let Rtcp::ReceiverReport(r) = fb {
+                    for rep in r.reports.iter() {
+                        assert!(rr_ssrcs.insert(*rep.ssrc), "duplicate RR SSRC");
+                    }
+                }
+            });
+            assert!(len > 0 && len <= buf.len());
+        }
+        assert_eq!(rr_ssrcs.len(), 500);
+
+        // Large 500-SR + 500-SDES burst drains every SSRC exactly once.
+        let mut burst = VecDeque::with_capacity(1000);
+        for i in 0..500u32 {
+            burst.push_back(Rtcp::SenderReport(SenderReport {
+                sender_info: SenderInfo {
+                    ssrc: (1000 + i).into(),
+                    ntp_time: now,
+                    rtp_time: MediaTime::from_secs(4),
+                    sender_packet_count: 5,
+                    sender_octet_count: 6,
+                },
+                reports: ReportList::new(),
+            }));
+            burst.push_back(Rtcp::SourceDescription(Descriptions {
+                reports: Box::new(
+                    Sdes {
+                        ssrc: (1000 + i).into(),
+                        values: (SdesType::CNAME, "cname".into()).into(),
+                    }
+                    .into(),
+                ),
+            }));
+        }
+
+        let mut sr_ssrcs = HashSet::new();
+        let mut sdes_ssrcs = HashSet::new();
+        while !burst.is_empty() {
+            let len = Rtcp::write_packet(&mut burst, &mut buf, |fb| match fb {
+                Rtcp::SenderReport(sr) => {
+                    assert!(sr_ssrcs.insert(*sr.sender_info.ssrc), "duplicate SR SSRC");
+                }
+                Rtcp::SourceDescription(d) => {
+                    for s in d.reports.iter() {
+                        assert!(sdes_ssrcs.insert(*s.ssrc), "duplicate SDES SSRC");
+                    }
+                }
+                _ => {}
+            });
+            assert!(len > 0 && len <= buf.len());
+        }
+        let expected: HashSet<u32> = (1000..1500).collect();
+        assert_eq!(sr_ssrcs, expected);
+        assert_eq!(sdes_ssrcs, expected);
     }
 }
