@@ -181,6 +181,9 @@ pub struct StreamTx {
 
     /// MTU warn threshold; used to cap spurious-padding RTX cache lookups.
     mtu_warn: usize,
+
+    /// Whether this stream is already listed in `Streams::dirty_tx`.
+    dirty: bool,
 }
 
 /// RTP packet data to enqueue on a direct RTP send stream.
@@ -392,6 +395,7 @@ impl StreamTx {
             remote_acked_ssrc: false,
             remote_acked_rtx_ssrc: false,
             mtu_warn,
+            dirty: false,
         }
     }
 
@@ -1296,18 +1300,21 @@ impl StreamTx {
         self.send_queue.need_timeout()
     }
 
+    /// Returns `true` when this call ran first-timeout initialization.
     pub(crate) fn handle_timeout<'a>(
         &mut self,
         now: Instant,
         get_media: impl FnOnce() -> (&'a Media, &'a CodecConfig),
-    ) {
+    ) -> bool {
         // If kind is None, this is the first time we ever get a handle_timeout.
-        if self.kind.is_none() {
+        let initialized = self.kind.is_none();
+        if initialized {
             let (media, config) = get_media();
             self.on_first_timeout(media, config);
         }
 
         self.send_queue.handle_timeout(now);
+        initialized
     }
 
     fn on_first_timeout(&mut self, media: &Media, config: &CodecConfig) {
@@ -1382,6 +1389,16 @@ impl StreamTx {
 
     pub(crate) fn is_midrid(&self, midrid: MidRid) -> bool {
         midrid.special_equals(&self.midrid)
+    }
+
+    pub(crate) fn mark_dirty(&mut self) -> bool {
+        let was_dirty = self.dirty;
+        self.dirty = true;
+        !was_dirty
+    }
+
+    pub(crate) fn clear_dirty(&mut self) {
+        self.dirty = false;
     }
 }
 
