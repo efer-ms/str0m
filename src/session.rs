@@ -68,6 +68,13 @@ pub(crate) struct Session {
     // Notice the fields are maybe not in m-line index order since the app
     // might be spliced in somewhere.
     pub medias: Vec<Media>,
+    media_index: HashMap<Mid, usize>,
+
+    /// Conservative sticky flag to skip empty `medias` scans in `poll_event`.
+    has_media_events: bool,
+
+    /// Cached result of `probe_media()`, refreshed whenever media eligibility changes.
+    cached_probe_media: Option<(Mid, Pt)>,
 
     // The actual RTP encoded streams.
     pub streams: Streams,
@@ -196,6 +203,9 @@ impl Session {
         Session {
             id,
             medias: vec![],
+            media_index: HashMap::new(),
+            has_media_events: false,
+            cached_probe_media: None,
             streams: Streams::new(enable_stats, *config.mtu.end(), config.pause_threshold),
             app: None,
             reordering_size_audio: config.reordering_size_audio,
@@ -305,11 +315,18 @@ impl Session {
 
         let do_nack = now >= self.nack_at().unwrap_or(not_happening());
 
+        let medias = &self.medias;
+        let media_index = &self.media_index;
         self.streams.handle_timeout(
             now,
             sender_ssrc,
             do_nack,
-            &self.medias,
+            |mid| {
+                media_index
+                    .get(&mid)
+                    .and_then(|&idx| medias.get(idx))
+                    .unwrap()
+            },
             StreamTimeoutConfig {
                 codecs: &self.codec_config,
                 intervals: self.intervals,
@@ -405,13 +422,14 @@ impl Session {
         let probe_media = probe_media.filter(|_| self.pacer.active_cluster().is_some());
         self.streams.set_probe_media(probe_media);
         let medias = &self.medias;
+        let media_index = &self.media_index;
         let codecs = &self.codec_config;
         let iter = self.streams.send_queue_states(now, |mid, pt| {
             // Reuse the already-validated fallback binding when it matches.
             probe_media == Some((mid, pt))
-                || medias
-                    .iter()
-                    .find(|m| m.mid() == mid)
+                || media_index
+                    .get(&mid)
+                    .and_then(|&idx| medias.get(idx))
                     .is_some_and(|media| Self::probe_pt(media, codecs, Some(pt)).is_some())
         });
 
@@ -430,9 +448,13 @@ impl Session {
     // Use a negotiated PT and MID so browser transports can route the packet to
     // their receive-side congestion controller before discarding the empty payload.
     fn probe_media(&self) -> Option<(Mid, Pt)> {
-        self.medias.iter().find_map(|media| {
+        self.cached_probe_media
+    }
+
+    fn refresh_probe_media(&mut self) {
+        self.cached_probe_media = self.medias.iter().find_map(|media| {
             Self::probe_pt(media, &self.codec_config, None).map(|pt| (media.mid(), pt))
-        })
+        });
     }
 
     // A regular padding source needs feedback for its actual payload type;
@@ -657,7 +679,7 @@ impl Session {
             }
         };
 
-        let mut stream = mapped.and_then(|(_, ssrc)| self.streams.stream_rx(&ssrc));
+        let mut stream = mapped.and_then(|(_, ssrc)| self.streams.stream_rx_for_rtp(&ssrc));
         let maybe_params = if header.ssrc.is_probe() {
             self.probe_payload_params.as_ref()
         } else {
@@ -1007,15 +1029,9 @@ impl Session {
             }
 
             if fb.is_for_rx() {
-                let Some(stream) = self.streams.stream_rx(&fb.ssrc()) else {
-                    continue;
-                };
-                stream.handle_rtcp(now, fb);
+                self.streams.handle_rtcp_rx(now, fb);
             } else {
-                let Some(stream) = self.streams.stream_tx(&fb.ssrc()) else {
-                    continue;
-                };
-                stream.handle_rtcp(now, fb);
+                self.streams.handle_rtcp_tx(now, fb);
             }
         }
 
@@ -1104,6 +1120,10 @@ impl Session {
             }));
         }
 
+        if !self.has_media_events {
+            return None;
+        }
+
         for media in &mut self.medias {
             if media.need_open_event {
                 media.need_open_event = false;
@@ -1125,6 +1145,7 @@ impl Session {
             }
         }
 
+        self.has_media_events = false;
         None
     }
 
@@ -1136,7 +1157,7 @@ impl Session {
             let mid = media.mid();
             for (rid, buf) in media.receive_buffers() {
                 let deadline = buf.recovery_candidate().and_then(|(range, received)| {
-                    match self.streams.stream_rx_by_midrid(MidRid(mid, rid)) {
+                    match self.streams.stream_rx_by_midrid_ref(MidRid(mid, rid)) {
                         Some(stream) => stream.recovery_deadline(range, received),
                         None => received.checked_add(Duration::from_millis(300)),
                     }
@@ -1271,7 +1292,11 @@ impl Session {
         // The cluster_id is captured by the pacer at poll time, before register_send() might clear it
         let (midrid, cluster_id) = self.pacer.poll_queue()?;
         let stream = self.streams.stream_tx_by_midrid(midrid)?;
-        let Some(media) = self.medias.iter().find(|m| m.mid() == stream.mid()) else {
+        let Some(media) = self
+            .media_index
+            .get(&stream.mid())
+            .and_then(|&idx| self.medias.get(idx))
+        else {
             trace!("Pacer pointed to mid {} which has no media", midrid.mid());
             return None;
         };
@@ -1388,18 +1413,18 @@ impl Session {
     }
 
     pub fn has_mid(&self, mid: Mid) -> bool {
-        self.medias.iter().any(|m| m.mid() == mid) || self.app.is_some_and(|app| app.mid == mid)
+        self.media_index.contains_key(&mid) || self.app.is_some_and(|app| app.mid == mid)
     }
 
-    fn regular_feedback_at(&self) -> Option<Instant> {
+    fn regular_feedback_at(&mut self) -> Option<Instant> {
         self.streams.regular_feedback_at(self.intervals)
     }
 
-    fn paused_at(&self) -> Option<Instant> {
+    fn paused_at(&mut self) -> Option<Instant> {
         self.streams.paused_at()
     }
 
-    fn nack_at(&self) -> Option<Instant> {
+    fn nack_at(&mut self) -> Option<Instant> {
         // Paused streams stop counting as NACK-enabled once their pending retries finish,
         // so an idle session doesn't wake every NACK_MIN_INTERVAL for as long as it lives.
         if !self.streams.any_nack_enabled() {
@@ -1463,8 +1488,24 @@ impl Session {
         self.medias.len() + usize::from(self.app.is_some())
     }
 
-    pub fn add_media(&mut self, media: Media) {
+    pub fn add_media(&mut self, media: Media) -> &mut Media {
+        let mid = media.mid();
+        if let Some(&idx) = self.media_index.get(&mid) {
+            return &mut self.medias[idx];
+        }
+        if media.need_open_event || media.need_changed_event {
+            self.has_media_events = true;
+        }
+        let idx = self.medias.len();
         self.medias.push(media);
+        self.media_index.insert(mid, idx);
+        self.refresh_probe_media();
+        &mut self.medias[idx]
+    }
+
+    pub fn mark_media_events(&mut self) {
+        self.has_media_events = true;
+        self.refresh_probe_media();
     }
 
     pub fn medias(&self) -> &[Media] {
@@ -1472,8 +1513,25 @@ impl Session {
     }
 
     pub fn remove_media(&mut self, mid: Mid) {
-        self.medias.retain(|media| media.mid() != mid);
+        if let Some(pos) = self.media_index.get(&mid).copied() {
+            self.remove_media_at(pos);
+        }
         self.streams.remove_streams_by_mid(mid);
+    }
+
+    /// Remove the media at `pos` while preserving relative order of the remaining
+    /// medias so `probe_media()` keeps its current selection when an earlier m-line
+    /// is removed.
+    pub(crate) fn remove_media_at(&mut self, pos: usize) -> Mid {
+        let removed = self.medias.remove(pos);
+        let mid = removed.mid();
+        self.media_index.remove(&mid);
+        // Every entry after `pos` shifted left by one.
+        for (i, media) in self.medias.iter().enumerate().skip(pos) {
+            self.media_index.insert(media.mid(), i);
+        }
+        self.refresh_probe_media();
+        mid
     }
 
     fn configure_pacer(&mut self) {
@@ -1507,11 +1565,14 @@ impl Session {
     }
 
     pub fn media_by_mid(&self, mid: Mid) -> Option<&Media> {
-        self.medias.iter().find(|m| m.mid() == mid)
+        self.media_index.get(&mid).and_then(|&i| self.medias.get(i))
     }
 
     pub fn media_by_mid_mut(&mut self, mid: Mid) -> Option<&mut Media> {
-        self.medias.iter_mut().find(|m| m.mid() == mid)
+        self.media_index
+            .get(&mid)
+            .copied()
+            .and_then(|i| self.medias.get_mut(i))
     }
 
     fn do_payload(&mut self, now: Instant) -> Result<(), RtcError> {
@@ -1553,6 +1614,8 @@ impl Session {
         }
 
         media.set_direction(direction);
+        self.has_media_events = true;
+        self.refresh_probe_media();
 
         if old_dir.is_sending() && !direction.is_sending() {
             self.streams.reset_buffers_tx(mid);
@@ -1576,6 +1639,7 @@ impl Session {
 
         media.mark_stopped();
         self.set_direction(mid, Direction::Inactive);
+        self.refresh_probe_media();
 
         true
     }
@@ -1816,5 +1880,55 @@ mod tests {
             un_red(&mut header, &data, expected_primary_pt).is_none(),
             "RED associated with Opus must not reinterpret a PCMU primary block as Opus"
         );
+    }
+
+    #[test]
+    fn duplicate_add_media_reuses_existing_index() {
+        let cfg = RtcConfig::default();
+        let mut s = Session::new(&cfg);
+        let mid: Mid = "v0".into();
+        let exts = s.exts.cloned_with_type(false);
+        s.add_media(Media::from_direct_api(
+            mid,
+            0,
+            crate::media::MediaKind::Video,
+            exts.clone(),
+        ));
+        s.add_media(Media::from_direct_api(
+            mid,
+            1,
+            crate::media::MediaKind::Video,
+            exts,
+        ));
+
+        assert_eq!(s.medias.len(), 1);
+        assert_eq!(s.media_by_mid(mid).unwrap().index(), 0);
+        s.remove_media(mid);
+        assert!(s.medias.is_empty());
+        assert!(s.media_by_mid(mid).is_none());
+    }
+
+    #[test]
+    fn remove_media_preserves_probe_media_order() {
+        let cfg = RtcConfig::default().enable_bwe(Some(Bitrate::mbps(1)));
+        let mut s = Session::new(&cfg);
+        let exts = s.exts.cloned_with_type(false);
+        let mut a =
+            Media::from_direct_api("a".into(), 0, crate::media::MediaKind::Video, exts.clone());
+        a.set_direction(Direction::RecvOnly);
+        let b = Media::from_direct_api("b".into(), 1, crate::media::MediaKind::Video, exts.clone());
+        let c = Media::from_direct_api("c".into(), 2, crate::media::MediaKind::Video, exts);
+        s.add_media(a);
+        s.add_media(b);
+        s.add_media(c);
+
+        let initial = s.probe_media().expect("b should be selected");
+        assert_eq!(initial.0, Mid::from("b"));
+
+        // Removing earlier recvonly `a` must keep `b` ahead of `c`.
+        s.remove_media("a".into());
+        assert_eq!(s.probe_media(), Some(initial));
+        assert_eq!(s.media_by_mid("b".into()).unwrap().mid(), Mid::from("b"));
+        assert_eq!(s.media_by_mid("c".into()).unwrap().mid(), Mid::from("c"));
     }
 }

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::{self};
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,7 +16,7 @@ use crate::rtp_::{Bitrate, Pt};
 use crate::rtp_::{DlrrItem, Rtcp, RtcpFb, RtpHeader};
 use crate::rtp_::{MediaTime, SenderInfo};
 use crate::rtp_::{Mid, Rid, SeqNo};
-use crate::util::already_happened;
+use crate::util::{Schedule, already_happened};
 
 pub use self::receive::StreamRx;
 pub use self::send::{RtpWrite, StreamTx, StreamTxQueueInfo};
@@ -136,6 +136,28 @@ pub(crate) struct Streams {
     /// All outgoing encoded streams.
     streams_tx: HashMap<Ssrc, StreamTx>,
 
+    /// O(1) index of receive stream SSRCs per `Mid`.
+    rx_by_mid: HashMap<Mid, Vec<Ssrc>>,
+
+    /// O(1) index of transmit stream SSRCs per `Mid`.
+    tx_by_mid: HashMap<Mid, Vec<Ssrc>>,
+
+    /// Lazy-evicting schedule of periodic SR (`is_tx = true`) and RR (`is_tx = false`) deadlines.
+    feedback_schedule: Schedule<(Ssrc, bool)>,
+
+    /// Lazy-evicting schedule of receive-stream pause-check deadlines.
+    pause_schedule: Schedule<Ssrc>,
+
+    /// Cached result of `streams_rx.values().any(|s| s.nack_enabled())`.
+    any_nack_enabled: Option<bool>,
+
+    /// Conservative sticky flags to skip empty scans across `streams_rx` and `streams_tx`.
+    has_rx_requests: bool,
+    has_paused_events: bool,
+    has_sender_feedback: bool,
+    has_keyframe_requests: bool,
+    has_remb_requests: bool,
+
     /// Non-media padding source. Its sequence counter survives media changes.
     probe_tx: StreamTx,
     probe_media: Option<(Mid, Pt)>,
@@ -144,9 +166,10 @@ pub(crate) struct Streams {
     /// have any reasonable value to use.
     default_ssrc_tx: Ssrc,
 
-    /// We need to report all RR/SR for a Mid together in one RTCP. This is a dynamic
-    /// list that we don't want to allocate on every handle_timeout.
-    mids_to_report: Vec<Mid>,
+    /// We need to report all RR/SR for a Mid together in one RTCP. These dynamic
+    /// sets are reused so we don't allocate on every handle_timeout.
+    mids_to_report: HashSet<Mid>,
+    tx_mids_to_report: HashSet<Mid>,
 
     /// Whether periodic statistics reports are expected to be generated. This informs us on
     /// whether we should be holding onto data needed for those reports or not.
@@ -178,10 +201,21 @@ impl Streams {
             rx_lookup: Default::default(),
             last_rx_lookup_cleanup: already_happened(),
             streams_tx: Default::default(),
+            rx_by_mid: Default::default(),
+            tx_by_mid: Default::default(),
+            feedback_schedule: Schedule::default(),
+            pause_schedule: Schedule::default(),
+            any_nack_enabled: None,
+            has_rx_requests: false,
+            has_paused_events: false,
+            has_sender_feedback: false,
+            has_keyframe_requests: false,
+            has_remb_requests: false,
             probe_tx: StreamTx::new_probe(mtu_warn),
             probe_media: None,
             default_ssrc_tx: 0.into(), // this will be changed
-            mids_to_report: Vec::with_capacity(10),
+            mids_to_report: HashSet::with_capacity(10),
+            tx_mids_to_report: HashSet::with_capacity(10),
             enable_stats,
             mtu_warn,
             pause_threshold,
@@ -207,7 +241,7 @@ impl Streams {
             return;
         }
 
-        let maybe_stream = self.stream_rx_by_midrid(midrid);
+        let maybe_stream = self.stream_rx_by_midrid_ref(midrid);
 
         let (ssrc_main, rtx) = if is_main {
             let maybe_rtx = maybe_stream.and_then(|s| s.rtx());
@@ -239,7 +273,7 @@ impl Streams {
             return;
         }
 
-        let maybe_stream = self.stream_rx_by_midrid(midrid);
+        let maybe_stream = self.stream_rx_by_midrid_ref(midrid);
 
         let (ssrc_main, rtx) = if is_main {
             let maybe_rtx = maybe_stream.and_then(|s| s.rtx());
@@ -266,7 +300,7 @@ impl Streams {
         media: &mut Media,
         payload: PayloadParams,
     ) {
-        let maybe_stream = self.stream_rx_by_midrid(midrid);
+        let maybe_stream = self.stream_rx_by_midrid_ref(midrid);
 
         if let Some(stream) = maybe_stream {
             let ssrc_from = stream.ssrc();
@@ -306,21 +340,41 @@ impl Streams {
         midrid: MidRid,
         suppress_nack: bool,
     ) -> &mut StreamRx {
-        let stream = self
-            .streams_rx
-            .entry(ssrc)
-            .or_insert_with(|| StreamRx::new(ssrc, midrid, suppress_nack, self.pause_threshold));
+        let mut inserted = false;
+        let stream = self.streams_rx.entry(ssrc).or_insert_with(|| {
+            inserted = true;
+            StreamRx::new(ssrc, midrid, suppress_nack, self.pause_threshold)
+        });
 
+        let had_rtx = stream.rtx().is_some();
         if let Some(rtx) = rtx {
             stream.maybe_reset_rtx(rtx);
         }
 
+        if inserted {
+            self.rx_by_mid.entry(midrid.mid()).or_default().push(ssrc);
+        }
+
+        let gained_first_rtx = !inserted && !had_rtx && stream.rtx().is_some();
+        if (inserted || gained_first_rtx) && !ssrc.is_probe() {
+            self.feedback_schedule
+                .push(already_happened(), (ssrc, false));
+        }
+
+        self.any_nack_enabled = None;
+        self.has_rx_requests = true;
         stream
     }
 
     pub fn remove_stream_rx(&mut self, ssrc: Ssrc) -> bool {
         let stream = self.streams_rx.remove(&ssrc);
         let existed = stream.is_some();
+        if let Some(stream) = stream {
+            remove_mid_ssrc(&mut self.rx_by_mid, stream.mid(), ssrc);
+            self.feedback_schedule.remove(&(ssrc, false));
+            self.pause_schedule.remove(&ssrc);
+            self.any_nack_enabled = None;
+        }
 
         self.rx_lookup.retain(|k, l| *k != ssrc && l.main != ssrc);
 
@@ -333,13 +387,52 @@ impl Streams {
         rtx: Option<Ssrc>,
         midrid: MidRid,
     ) -> &mut StreamTx {
-        self.streams_tx
-            .entry(ssrc)
-            .or_insert_with(|| StreamTx::new(ssrc, rtx, midrid, self.enable_stats, self.mtu_warn))
+        let mut inserted = false;
+        let stream = self.streams_tx.entry(ssrc).or_insert_with(|| {
+            inserted = true;
+            StreamTx::new(ssrc, rtx, midrid, self.enable_stats, self.mtu_warn)
+        });
+        if inserted {
+            self.tx_by_mid.entry(midrid.mid()).or_default().push(ssrc);
+        }
+        stream
     }
 
     pub fn remove_stream_tx(&mut self, ssrc: Ssrc) -> bool {
-        self.streams_tx.remove(&ssrc).is_some()
+        let Some(stream) = self.streams_tx.remove(&ssrc) else {
+            return false;
+        };
+        remove_mid_ssrc(&mut self.tx_by_mid, stream.mid(), ssrc);
+        self.feedback_schedule.remove(&(ssrc, true));
+        true
+    }
+
+    pub(crate) fn reset_stream_tx(
+        &mut self,
+        midrid: MidRid,
+        new_ssrc: Ssrc,
+        new_rtx: Option<Ssrc>,
+    ) -> Option<&mut StreamTx> {
+        let map_key = self.find_tx_key_by_midrid(midrid)?;
+        let stream = self.streams_tx.get_mut(&map_key)?;
+
+        // Don't change to the same SSRC
+        if stream.ssrc() == new_ssrc {
+            return None;
+        }
+
+        // If the stream has an RTX SSRC, New RTX must be provided and differ.
+        // But it is allowed to start or turn off RTX.
+        if stream.rtx().is_some() && stream.rtx() == new_rtx {
+            return None;
+        }
+
+        // Reset the stream with the new SSRC and RTX
+        stream.reset_ssrc(new_ssrc, new_rtx);
+        self.feedback_schedule
+            .push(already_happened(), (map_key, true));
+
+        self.streams_tx.get_mut(&map_key)
     }
 
     pub(crate) fn local_sender_ssrcs(&self) -> Vec<Ssrc> {
@@ -356,7 +449,53 @@ impl Streams {
     }
 
     pub fn stream_rx(&mut self, ssrc: &Ssrc) -> Option<&mut StreamRx> {
-        self.streams_rx.get_mut(ssrc)
+        let stream = self.streams_rx.get_mut(ssrc)?;
+        self.any_nack_enabled = None;
+        self.has_rx_requests = true;
+        Some(stream)
+    }
+
+    pub(crate) fn stream_rx_for_rtp(&mut self, ssrc: &Ssrc) -> Option<&mut StreamRx> {
+        let stream = self.streams_rx.get_mut(ssrc)?;
+        // A paused stream has no pause check, and a reduced threshold can pull
+        // the next deadline earlier. Push a placeholder so the schedule reads the
+        // authoritative deadline back once `update_register()` runs.
+        let is_paused = stream.paused_at().is_none();
+        if is_paused || stream.pause_threshold_reduced() {
+            self.pause_schedule.push(already_happened(), *ssrc);
+        }
+        if is_paused {
+            self.any_nack_enabled = None;
+            self.has_paused_events = true;
+        }
+        Some(stream)
+    }
+
+    pub(crate) fn handle_rtcp_rx(&mut self, now: Instant, fb: RtcpFb) {
+        let Some(stream) = self.streams_rx.get_mut(&fb.ssrc()) else {
+            return;
+        };
+        if matches!(fb, RtcpFb::SenderInfo(_)) {
+            self.has_sender_feedback = true;
+        }
+        stream.handle_rtcp(now, fb);
+    }
+
+    pub(crate) fn handle_rtcp_tx(&mut self, now: Instant, fb: RtcpFb) {
+        let ssrc = fb.ssrc();
+        let Some(stream) = self.streams_tx.get_mut(&ssrc) else {
+            return;
+        };
+        match fb {
+            RtcpFb::SrReq(_) => {
+                self.feedback_schedule
+                    .push(already_happened(), (ssrc, true));
+            }
+            RtcpFb::Pli(_) | RtcpFb::Fir(_) => self.has_keyframe_requests = true,
+            RtcpFb::Remb(_) => self.has_remb_requests = true,
+            _ => {}
+        }
+        stream.handle_rtcp(now, fb);
     }
 
     pub fn stream_tx(&mut self, ssrc: &Ssrc) -> Option<&mut StreamTx> {
@@ -396,18 +535,24 @@ impl Streams {
         None
     }
 
-    pub(crate) fn regular_feedback_at(&self, i: RtcpReportIntervals) -> Option<Instant> {
-        let r = self
-            .streams_rx
-            .values()
-            .filter(|s| !s.ssrc().is_probe())
-            .map(|s| s.receiver_report_at(i));
-        let s = self.streams_tx.values().map(|s| s.sender_report_at(i));
-        r.chain(s).min()
+    pub(crate) fn regular_feedback_at(&mut self, i: RtcpReportIntervals) -> Option<Instant> {
+        let streams_tx = &self.streams_tx;
+        let streams_rx = &self.streams_rx;
+        self.feedback_schedule.peek_verified(|(ssrc, is_tx)| {
+            if is_tx {
+                streams_tx.get(&ssrc).map(|s| s.sender_report_at(i))
+            } else if !ssrc.is_probe() {
+                streams_rx.get(&ssrc).map(|s| s.receiver_report_at(i))
+            } else {
+                None
+            }
+        })
     }
 
-    pub(crate) fn paused_at(&self) -> Option<Instant> {
-        self.streams_rx.values().find_map(|s| s.paused_at())
+    pub(crate) fn paused_at(&mut self) -> Option<Instant> {
+        let streams_rx = &self.streams_rx;
+        self.pause_schedule
+            .peek_verified(|ssrc| streams_rx.get(&ssrc).and_then(|s| s.paused_at()))
     }
 
     pub(crate) fn send_stream(&self) -> Option<Instant> {
@@ -418,69 +563,137 @@ impl Streams {
         }
     }
 
-    pub(crate) fn pending_request(&self) -> Option<Instant> {
+    pub(crate) fn pending_request(&mut self) -> Option<Instant> {
+        if !self.has_rx_requests {
+            return None;
+        }
         if self.streams_rx.values().any(|s| s.has_pending_request()) {
             Some(already_happened())
         } else {
+            self.has_rx_requests = false;
             None
         }
     }
 
-    pub(crate) fn handle_timeout(
+    pub(crate) fn handle_timeout<'a>(
         &mut self,
         now: Instant,
         sender_ssrc: Ssrc,
         do_nack: bool,
-        medias: &[Media],
-        config: StreamTimeoutConfig<'_>,
+        media_by_mid: impl Fn(Mid) -> &'a Media,
+        config: StreamTimeoutConfig<'a>,
         feedback: &mut VecDeque<Rtcp>,
     ) {
         let StreamTimeoutConfig { codecs, intervals } = config;
 
         self.mids_to_report.clear(); // Clear for checking StreamRx.
-        for stream in self.streams_rx.values() {
-            if stream.need_rr(now, intervals) {
-                self.mids_to_report.push(stream.mid());
+        self.tx_mids_to_report.clear();
+        while let Some((ssrc, is_tx)) = self.feedback_schedule.pop_due(now, |(ssrc, is_tx)| {
+            if is_tx {
+                self.streams_tx
+                    .get(&ssrc)
+                    .map(|s| s.sender_report_at(intervals))
+            } else if !ssrc.is_probe() {
+                self.streams_rx
+                    .get(&ssrc)
+                    .map(|s| s.receiver_report_at(intervals))
+            } else {
+                None
+            }
+        }) {
+            if is_tx {
+                if let Some(s) = self.streams_tx.get(&ssrc) {
+                    self.tx_mids_to_report.insert(s.mid());
+                }
+            } else if let Some(s) = self.streams_rx.get(&ssrc) {
+                self.mids_to_report.insert(s.mid());
             }
         }
 
-        for stream in self.streams_rx.values_mut() {
-            stream.maybe_create_keyframe_request(sender_ssrc, feedback);
-            stream.maybe_create_remb_request(sender_ssrc, feedback);
+        let rr_due = !self.mids_to_report.is_empty();
+        if do_nack || self.has_rx_requests {
+            for (&ssrc, stream) in &mut self.streams_rx {
+                if self.has_rx_requests {
+                    stream.maybe_create_keyframe_request(sender_ssrc, feedback);
+                    stream.maybe_create_remb_request(sender_ssrc, feedback);
+                }
 
-            // All StreamRx belonging to the same Mid are reported together.
-            if self.mids_to_report.contains(&stream.mid()) {
-                stream.create_rr_and_update(now, sender_ssrc, feedback);
+                // All StreamRx belonging to the same Mid are reported together.
+                if rr_due && self.mids_to_report.contains(&stream.mid()) {
+                    stream.create_rr_and_update(now, sender_ssrc, feedback);
+                    if !ssrc.is_probe() {
+                        self.feedback_schedule
+                            .push(stream.receiver_report_at(intervals), (ssrc, false));
+                    }
+                }
+
+                if do_nack {
+                    stream.maybe_create_nack(now, sender_ssrc, feedback);
+                }
             }
-
+            self.has_rx_requests = false;
             if do_nack {
-                stream.maybe_create_nack(now, sender_ssrc, feedback);
+                self.any_nack_enabled = None;
             }
-
-            stream.handle_timeout(now);
+        } else if rr_due {
+            // All StreamRx belonging to the same Mid are reported together.
+            for mid in &self.mids_to_report {
+                let Some(ssrcs) = self.rx_by_mid.get(mid) else {
+                    continue;
+                };
+                for &ssrc in ssrcs {
+                    let Some(stream) = self.streams_rx.get_mut(&ssrc) else {
+                        continue;
+                    };
+                    stream.create_rr_and_update(now, sender_ssrc, feedback);
+                    if !ssrc.is_probe() {
+                        self.feedback_schedule
+                            .push(stream.receiver_report_at(intervals), (ssrc, false));
+                    }
+                }
+            }
         }
 
-        self.mids_to_report.clear(); // start over for StreamTx.
-        for stream in self.streams_tx.values() {
-            if stream.need_sr(now, intervals) {
-                self.mids_to_report.push(stream.mid());
+        let mut any_paused = false;
+        while let Some(ssrc) = self.pause_schedule.pop_due(now, |ssrc| {
+            self.streams_rx.get(&ssrc).and_then(|s| s.paused_at())
+        }) {
+            if let Some(stream) = self.streams_rx.get_mut(&ssrc) {
+                any_paused |= stream.handle_timeout(now);
             }
         }
+        if any_paused {
+            self.has_paused_events = true;
+            self.any_nack_enabled = None;
+        }
 
-        for stream in self.streams_tx.values_mut() {
-            let mid = stream.mid();
-
-            // All StreamTx belonging to the same Mid are reported together.
-            if self.mids_to_report.contains(&mid) {
+        // All StreamTx belonging to the same Mid are reported together.
+        for mid in &self.tx_mids_to_report {
+            let Some(ssrcs) = self.tx_by_mid.get(mid) else {
+                continue;
+            };
+            for &ssrc in ssrcs {
+                let Some(stream) = self.streams_tx.get_mut(&ssrc) else {
+                    continue;
+                };
                 stream.create_sr_and_update(now, feedback);
+                self.feedback_schedule
+                    .push(stream.sender_report_at(intervals), (ssrc, true));
             }
+        }
+
+        for (&ssrc, stream) in &mut self.streams_tx {
+            let mid = stream.mid();
 
             // Finding the first (main) PT that also has RTX for the Media is expensive,
             // this closure is run only when needed.
             // The unwrap is okay because we cannot have StreamTx with a Mid without the corresponding Media.
-            let get_media = move || (medias.iter().find(|m| m.mid() == mid).unwrap(), codecs);
+            let get_media = || (media_by_mid(mid), codecs);
 
-            stream.handle_timeout(now, get_media);
+            if stream.handle_timeout(now, get_media) {
+                self.feedback_schedule
+                    .push(stream.sender_report_at(intervals), (ssrc, true));
+            }
         }
 
         if now > self.rx_lookup_at() {
@@ -491,18 +704,28 @@ impl Streams {
     }
 
     pub(crate) fn poll_keyframe_request(&mut self) -> Option<KeyframeRequest> {
-        self.streams_tx.values_mut().find_map(|s| {
+        if !self.has_keyframe_requests {
+            return None;
+        }
+        let req = self.streams_tx.values_mut().find_map(|s| {
             let kind = s.poll_keyframe_request()?;
             Some(KeyframeRequest {
                 mid: s.mid(),
                 rid: s.rid(),
                 kind,
             })
-        })
+        });
+        if req.is_none() {
+            self.has_keyframe_requests = false;
+        }
+        req
     }
 
     pub(crate) fn poll_sender_feedback(&mut self) -> Option<SenderFeedback> {
-        self.streams_rx.values_mut().find_map(|s| {
+        if !self.has_sender_feedback {
+            return None;
+        }
+        let feedback = self.streams_rx.values_mut().find_map(|s| {
             let (sender_info, at) = s.poll_sender_info()?;
 
             Some(SenderFeedback {
@@ -511,17 +734,36 @@ impl Streams {
                 received_at: at,
                 sender_info,
             })
-        })
+        });
+        if feedback.is_none() {
+            self.has_sender_feedback = false;
+        }
+        feedback
     }
 
     pub(crate) fn poll_remb_request(&mut self) -> Option<(Mid, Bitrate)> {
-        self.streams_tx
+        if !self.has_remb_requests {
+            return None;
+        }
+        let req = self
+            .streams_tx
             .values_mut()
-            .find_map(|s| s.poll_remb_request().map(|b| (s.mid(), b)))
+            .find_map(|s| s.poll_remb_request().map(|b| (s.mid(), b)));
+        if req.is_none() {
+            self.has_remb_requests = false;
+        }
+        req
     }
 
     pub(crate) fn poll_stream_paused(&mut self) -> Option<StreamPaused> {
-        self.streams_rx.values_mut().find_map(|s| s.poll_paused())
+        if !self.has_paused_events {
+            return None;
+        }
+        let paused = self.streams_rx.values_mut().find_map(|s| s.poll_paused());
+        if paused.is_none() {
+            self.has_paused_events = false;
+        }
+        paused
     }
 
     pub(crate) fn has_stream_rx(&self, ssrc: Ssrc) -> bool {
@@ -672,16 +914,56 @@ impl Streams {
             self.probe_media?;
             return Some(&mut self.probe_tx);
         }
-        self.streams_tx.values_mut().find(|s| s.is_midrid(midrid))
+        let ssrc = self.find_tx_key_by_midrid(midrid)?;
+        self.streams_tx.get_mut(&ssrc)
+    }
+
+    fn find_tx_key_by_midrid(&self, midrid: MidRid) -> Option<Ssrc> {
+        let ssrcs = self.tx_by_mid.get(&midrid.mid())?;
+        ssrcs.iter().copied().find(|ssrc| {
+            self.streams_tx
+                .get(ssrc)
+                .is_some_and(|s| s.is_midrid(midrid))
+        })
     }
 
     pub(crate) fn stream_rx_by_midrid(&mut self, midrid: MidRid) -> Option<&mut StreamRx> {
-        self.streams_rx.values_mut().find(|s| s.is_midrid(midrid))
+        let ssrc = self.find_rx_key_by_midrid(midrid)?;
+        let stream = self.streams_rx.get_mut(&ssrc)?;
+        self.any_nack_enabled = None;
+        self.has_rx_requests = true;
+        Some(stream)
+    }
+
+    pub(crate) fn stream_rx_by_midrid_ref(&self, midrid: MidRid) -> Option<&StreamRx> {
+        let ssrc = self.find_rx_key_by_midrid(midrid)?;
+        self.streams_rx.get(&ssrc)
+    }
+
+    fn find_rx_key_by_midrid(&self, midrid: MidRid) -> Option<Ssrc> {
+        let ssrcs = self.rx_by_mid.get(&midrid.mid())?;
+        ssrcs.iter().copied().find(|ssrc| {
+            self.streams_rx
+                .get(ssrc)
+                .is_some_and(|s| s.is_midrid(midrid))
+        })
     }
 
     pub(crate) fn remove_streams_by_mid(&mut self, mid: Mid) {
-        self.streams_tx.retain(|_, s| s.mid() != mid);
-        self.streams_rx.retain(|_, s| s.mid() != mid);
+        if let Some(ssrcs) = self.tx_by_mid.remove(&mid) {
+            for ssrc in ssrcs {
+                self.streams_tx.remove(&ssrc);
+                self.feedback_schedule.remove(&(ssrc, true));
+            }
+        }
+        if let Some(ssrcs) = self.rx_by_mid.remove(&mid) {
+            for ssrc in ssrcs {
+                self.streams_rx.remove(&ssrc);
+                self.feedback_schedule.remove(&(ssrc, false));
+                self.pause_schedule.remove(&ssrc);
+            }
+            self.any_nack_enabled = None;
+        }
         self.rx_lookup.retain(|_, v| v.mid != mid);
     }
 
@@ -706,12 +988,14 @@ impl Streams {
         mid: Mid,
         max_seq_lookup: impl Fn(Ssrc) -> Option<SeqNo>,
     ) {
+        self.any_nack_enabled = None;
         for s in self.streams_rx_by_mid(mid) {
             s.reset_buffers(&max_seq_lookup);
         }
     }
 
     pub(crate) fn change_stream_rx_ssrc(&mut self, ssrc_from: Ssrc, ssrc_to: Ssrc) -> bool {
+        self.any_nack_enabled = None;
         // This unwrap is OK, because we can't call change_stream_rx_ssrc without first
         // knowing there is such a StreamRx.
         let maybe_change = self.streams_rx.get_mut(&ssrc_from).unwrap();
@@ -724,9 +1008,26 @@ impl Streams {
         if did_change {
             // Unwrap is OK, see above.
             let to_change = self.streams_rx.remove(&ssrc_from).unwrap();
+            let mid = to_change.mid();
+            let paused_at = to_change.paused_at();
+
+            remove_mid_ssrc(&mut self.rx_by_mid, mid, ssrc_from);
+            self.feedback_schedule.remove(&(ssrc_from, false));
+            self.pause_schedule.remove(&ssrc_from);
 
             // Reinsert under new SSRC key.
             self.streams_rx.insert(ssrc_to, to_change);
+            let ssrcs = self.rx_by_mid.entry(mid).or_default();
+            if !ssrcs.contains(&ssrc_to) {
+                ssrcs.push(ssrc_to);
+            }
+            if !ssrc_to.is_probe() {
+                self.feedback_schedule
+                    .push(already_happened(), (ssrc_to, false));
+            }
+            if let Some(at) = paused_at {
+                self.pause_schedule.push(at, ssrc_to);
+            }
 
             // Remove previous mappings for the SSRC
             self.rx_lookup
@@ -759,14 +1060,26 @@ impl Streams {
     }
 
     /// Whether any receive stream currently needs NACK reports (see [`StreamRx::nack_enabled`]).
-    ///
-    /// Not cached: the answer changes with pause state and pending NACK retries.
-    pub(crate) fn any_nack_enabled(&self) -> bool {
-        self.streams_rx.values().any(|s| s.nack_enabled())
+    pub(crate) fn any_nack_enabled(&mut self) -> bool {
+        *self
+            .any_nack_enabled
+            .get_or_insert_with(|| self.streams_rx.values().any(|s| s.nack_enabled()))
     }
 
     fn rx_lookup_at(&self) -> Instant {
         self.last_rx_lookup_cleanup + RX_LOOKUP_CLEANUP_INTERVAL
+    }
+}
+
+fn remove_mid_ssrc(by_mid: &mut HashMap<Mid, Vec<Ssrc>>, mid: Mid, ssrc: Ssrc) {
+    let Some(ssrcs) = by_mid.get_mut(&mid) else {
+        return;
+    };
+    if let Some(pos) = ssrcs.iter().position(|&s| s == ssrc) {
+        ssrcs.swap_remove(pos);
+    }
+    if ssrcs.is_empty() {
+        by_mid.remove(&mid);
     }
 }
 
@@ -780,5 +1093,153 @@ impl fmt::Debug for RtpPacket {
             .field("nackable", &self.nackable)
             .field("timestamp", &self.timestamp)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media::MediaKind;
+    use crate::rtp_::Frequency;
+
+    #[test]
+    fn repeated_reset_stream_tx_schedules_sr_under_stored_key() {
+        let now = Instant::now();
+        let intervals = RtcpReportIntervals {
+            audio: Duration::from_secs(5),
+            video: Duration::from_secs(1),
+        };
+        let codecs = CodecConfig::new_with_defaults();
+        let exts = crate::rtp_::ExtensionMap::standard();
+        let media_a = Media::from_direct_api("a".into(), 0, MediaKind::Video, exts.clone());
+        let media_b = Media::from_direct_api("b".into(), 1, MediaKind::Video, exts);
+        let medias = [media_a, media_b];
+
+        let mut streams = Streams::new(false, 1200, Duration::from_millis(1500));
+        streams.declare_stream_tx(10.into(), None, MidRid("a".into(), None));
+        streams.declare_stream_tx(20.into(), None, MidRid("b".into(), None));
+
+        let mut fb = VecDeque::new();
+        let lookup = |mid| medias.iter().find(|m| m.mid() == mid).unwrap();
+        let cfg = || StreamTimeoutConfig {
+            codecs: &codecs,
+            intervals,
+        };
+        // First timeout initializes both streams and sends their initial SRs.
+        streams.handle_timeout(now, 10.into(), false, lookup, cfg(), &mut fb);
+        streams.handle_timeout(now, 10.into(), false, lookup, cfg(), &mut fb);
+        fb.clear();
+
+        // Reset stream A twice (10 -> 11 -> 12) while stream B's SR is still in the future.
+        assert!(
+            streams
+                .reset_stream_tx(MidRid("a".into(), None), 11.into(), None)
+                .is_some()
+        );
+        streams.handle_timeout(
+            now + Duration::from_millis(10),
+            10.into(),
+            false,
+            lookup,
+            cfg(),
+            &mut fb,
+        );
+        fb.clear();
+
+        assert!(
+            streams
+                .reset_stream_tx(MidRid("a".into(), None), 12.into(), None)
+                .is_some()
+        );
+        assert!(
+            streams.regular_feedback_at(intervals).unwrap() <= now + Duration::from_millis(10),
+            "second reset must surface immediate SR ahead of stream B"
+        );
+    }
+
+    #[test]
+    fn existing_stream_rx_acquiring_rtx_surfaces_earlier_rr_deadline() {
+        let now = Instant::now();
+        let intervals = RtcpReportIntervals {
+            audio: Duration::from_secs(5),
+            video: Duration::from_secs(1),
+        };
+        let codecs = CodecConfig::new_with_defaults();
+        let lookup = |_mid| -> &Media { unreachable!() };
+        let cfg = || StreamTimeoutConfig {
+            codecs: &codecs,
+            intervals,
+        };
+
+        let mut streams = Streams::new(false, 1200, Duration::from_millis(1500));
+        // Two audio-like streams (no RTX -> 5s RR interval); stream 2 has a later baseline.
+        streams.expect_stream_rx(1.into(), None, MidRid("a".into(), None), true);
+        let mut fb = VecDeque::new();
+        streams.handle_timeout(now, 99.into(), false, lookup, cfg(), &mut fb);
+        streams.expect_stream_rx(2.into(), None, MidRid("b".into(), None), true);
+        streams.handle_timeout(
+            now + Duration::from_secs(2),
+            99.into(),
+            false,
+            lookup,
+            cfg(),
+            &mut fb,
+        );
+        // Stream 1 is due at now+5s; stream 2 is due at now+7s.
+        assert_eq!(
+            streams.regular_feedback_at(intervals),
+            Some(now + Duration::from_secs(5))
+        );
+
+        // Stream 2 acquires its first RTX SSRC -> its RR interval drops from 5s to 1s (now+3s).
+        streams.expect_stream_rx(2.into(), Some(22.into()), MidRid("b".into(), None), false);
+        assert_eq!(
+            streams.regular_feedback_at(intervals),
+            Some(now + Duration::from_secs(3))
+        );
+    }
+
+    #[test]
+    fn reduced_pause_threshold_surfaces_earlier_deadline() {
+        let now = Instant::now();
+        let mut streams = Streams::new(false, 1200, Duration::from_millis(1500));
+        streams.expect_stream_rx(1.into(), None, MidRid("a".into(), None), true);
+        streams.expect_stream_rx(2.into(), None, MidRid("b".into(), None), true);
+
+        let hdr = RtpHeader::default();
+        streams
+            .stream_rx_for_rtp(&1.into())
+            .unwrap()
+            .update_register(now, &hdr, Frequency::NINETY_KHZ, false, 1.into(), false);
+        streams
+            .stream_rx_for_rtp(&2.into())
+            .unwrap()
+            .update_register(
+                now + Duration::from_millis(100),
+                &hdr,
+                Frequency::NINETY_KHZ,
+                false,
+                1.into(),
+                false,
+            );
+        assert_eq!(streams.paused_at(), Some(now + Duration::from_millis(1500)));
+
+        // Shrink stream 2's pause threshold to 200ms while stream 1 stays at the root (1500ms).
+        streams
+            .stream_rx(&2.into())
+            .unwrap()
+            .set_pause_threshold(Duration::from_millis(200));
+        streams
+            .stream_rx_for_rtp(&2.into())
+            .unwrap()
+            .update_register(
+                now + Duration::from_millis(200),
+                &hdr,
+                Frequency::NINETY_KHZ,
+                false,
+                2.into(),
+                false,
+            );
+        assert_eq!(streams.paused_at(), Some(now + Duration::from_millis(400)));
     }
 }

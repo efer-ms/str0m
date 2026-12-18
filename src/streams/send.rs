@@ -1098,10 +1098,6 @@ impl StreamTx {
         Some(())
     }
 
-    pub(crate) fn need_sr(&self, now: Instant, intervals: RtcpReportIntervals) -> bool {
-        now >= self.sender_report_at(intervals)
-    }
-
     pub(crate) fn create_sr_and_update(&mut self, now: Instant, feedback: &mut VecDeque<Rtcp>) {
         let sr = self.create_sender_report(now);
 
@@ -1296,18 +1292,21 @@ impl StreamTx {
         self.send_queue.need_timeout()
     }
 
+    /// Returns `true` when this call ran first-timeout initialization.
     pub(crate) fn handle_timeout<'a>(
         &mut self,
         now: Instant,
         get_media: impl FnOnce() -> (&'a Media, &'a CodecConfig),
-    ) {
+    ) -> bool {
         // If kind is None, this is the first time we ever get a handle_timeout.
-        if self.kind.is_none() {
+        let is_first_timeout = self.kind.is_none();
+        if is_first_timeout {
             let (media, config) = get_media();
             self.on_first_timeout(media, config);
         }
 
         self.send_queue.handle_timeout(now);
+        is_first_timeout
     }
 
     fn on_first_timeout(&mut self, media: &Media, config: &CodecConfig) {

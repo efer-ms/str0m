@@ -119,6 +119,10 @@ pub struct StreamRx {
 
     /// The configured threshold before considering the lack of packets as going into paused.
     pause_threshold: Duration,
+
+    /// Set when `set_pause_threshold()` shrinks `pause_threshold` so the next incoming
+    /// packet refreshes `pause_schedule` with the earlier deadline.
+    pause_threshold_reduced: bool,
 }
 
 /// The last sender info we recieved.
@@ -186,6 +190,7 @@ impl StreamRx {
             paused: true,
             need_paused_event: false,
             pause_threshold,
+            pause_threshold_reduced: false,
         }
     }
 
@@ -224,7 +229,14 @@ impl StreamRx {
     ///
     /// This event is emitted when no packet have received for this duration.
     pub fn set_pause_threshold(&mut self, t: Duration) {
+        if t < self.pause_threshold {
+            self.pause_threshold_reduced = true;
+        }
         self.pause_threshold = t;
+    }
+
+    pub(crate) fn pause_threshold_reduced(&self) -> bool {
+        self.pause_threshold_reduced
     }
 
     /// The last time we received a packet.
@@ -355,15 +367,16 @@ impl StreamRx {
         self.pending_request_keyframe.is_some() || self.pending_request_remb.is_some()
     }
 
-    pub(crate) fn handle_timeout(&mut self, now: Instant) {
+    /// Returns `true` when the stream transitions into paused state.
+    pub(crate) fn handle_timeout(&mut self, now: Instant) -> bool {
         // No scheduled paused check?
         if self.check_paused_at.is_none() {
-            return;
+            return false;
         }
 
         // Not reached scheduled paused check?
         if Some(now) < self.check_paused_at {
-            return;
+            return false;
         }
 
         // Every update() schedules a paused check in the future. If we have reached that
@@ -372,6 +385,7 @@ impl StreamRx {
 
         self.paused = true;
         self.need_paused_event = true;
+        true
     }
 
     pub(crate) fn extend_seq(
@@ -533,6 +547,7 @@ impl StreamRx {
             self.need_paused_event = true;
         }
         self.check_paused_at = Some(now + self.pause_threshold);
+        self.pause_threshold_reduced = false;
 
         let is_new_packet = if is_repair {
             let is_new = self.is_new_packet(true, seq_no);
@@ -711,14 +726,6 @@ impl StreamRx {
         let x = self.fir_seq_no;
         self.fir_seq_no = self.fir_seq_no.wrapping_add(1);
         x
-    }
-
-    pub(crate) fn need_rr(&self, now: Instant, intervals: RtcpReportIntervals) -> bool {
-        if self.ssrc.is_probe() {
-            return false;
-        }
-
-        now >= self.receiver_report_at(intervals)
     }
 
     pub(crate) fn create_rr_and_update(
