@@ -56,12 +56,22 @@ impl SigningKeyTrait for EcdsaSigningKey {
         signer
             .update(data)
             .map_err(|_| CryptoError::OperationFailed(CryptoOperation::Sign))?;
-        let signature = signer
-            .sign_to_vec()
+        let mut signature = [0; 104];
+        let required = signer
+            .len()
             .map_err(|_| CryptoError::OperationFailed(CryptoOperation::Sign))?;
+        if required > signature.len() {
+            return Err(CryptoError::OperationFailed(CryptoOperation::Sign));
+        }
+        let written = signer
+            .sign(&mut signature)
+            .map_err(|_| CryptoError::OperationFailed(CryptoOperation::Sign))?;
+        let signature = signature
+            .get(..written)
+            .ok_or(CryptoError::OperationFailed(CryptoOperation::Sign))?;
 
         out.clear();
-        out.extend_from_slice(&signature);
+        out.extend_from_slice(signature);
         Ok(())
     }
 
@@ -227,6 +237,37 @@ mod tests {
     use openssl::rsa::{Padding, Rsa};
     use openssl::sign::Signer;
     use openssl::x509::{X509, X509NameBuilder};
+
+    #[test]
+    fn bounded_signatures_preserve_der_and_failed_output() {
+        for (nid, hash, wrong_hash) in [
+            (
+                Nid::X9_62_PRIME256V1,
+                HashAlgorithm::SHA256,
+                HashAlgorithm::SHA384,
+            ),
+            (Nid::SECP384R1, HashAlgorithm::SHA384, HashAlgorithm::SHA256),
+        ] {
+            let group = EcGroup::from_curve_name(nid).unwrap();
+            let pkey = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
+            let cert = certificate(&pkey);
+            let mut key = KEY_PROVIDER
+                .load_private_key(&pkey.private_key_to_der().unwrap())
+                .unwrap();
+            let mut output = Buf::new();
+            for message in [b"".as_slice(), b"message"] {
+                output.extend_from_slice(b"previous contents");
+                key.sign(message, hash, &mut output).unwrap();
+                openssl::ecdsa::EcdsaSig::from_der(&output).unwrap();
+                SIGNATURE_VERIFIER
+                    .verify_signature(&cert, message, &output, hash, SignatureAlgorithm::ECDSA)
+                    .unwrap();
+            }
+            let saved = output.as_ref().to_vec();
+            assert!(key.sign(b"message", wrong_hash, &mut output).is_err());
+            assert_eq!(output.as_ref(), saved);
+        }
+    }
 
     #[test]
     fn rsa_certificate_signatures() {

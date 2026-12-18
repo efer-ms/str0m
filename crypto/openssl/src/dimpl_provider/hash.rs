@@ -21,14 +21,7 @@ impl HashProvider for OsslHashProvider {
 pub(super) static HASH_PROVIDER: OsslHashProvider = OsslHashProvider;
 
 struct OsslHashContext {
-    digest: MessageDigest,
-    /// Accumulated data for `clone_and_finalize` support.
-    ///
-    /// OpenSSL's `Hasher` doesn't expose `EVP_MD_CTX_copy_ex` for cloning,
-    /// so we replay all data into a fresh hasher on each `clone_and_finalize` call.
-    /// This is O(n) in accumulated data size, but acceptable since DTLS handshake
-    /// transcripts are bounded (typically a few KB).
-    data: Vec<u8>,
+    hasher: Hasher,
 }
 
 impl std::fmt::Debug for OsslHashContext {
@@ -40,22 +33,18 @@ impl std::fmt::Debug for OsslHashContext {
 impl OsslHashContext {
     fn new(digest: MessageDigest) -> Self {
         Self {
-            digest,
-            data: Vec::new(),
+            hasher: Hasher::new(digest).expect("Hasher::new"),
         }
     }
 }
 
 impl HashContext for OsslHashContext {
     fn update(&mut self, data: &[u8]) {
-        self.data.extend_from_slice(data);
+        self.hasher.update(data).expect("hasher update");
     }
 
     fn clone_and_finalize(&self, out: &mut Buf) {
-        // Create a new hasher, replay all data, and finalize
-        let mut hasher = Hasher::new(self.digest).expect("Hasher::new");
-        hasher.update(&self.data).expect("hasher update");
-        let digest = hasher.finish().expect("hasher finish");
+        let digest = self.hasher.clone().finish().expect("hasher finish");
         out.clear();
         out.extend_from_slice(&digest);
     }
@@ -65,6 +54,28 @@ impl HashContext for OsslHashContext {
 mod tests {
     use super::*;
     use crate::dimpl_provider::test_utils::to_hex;
+
+    #[test]
+    fn incremental_snapshots_preserve_both_hash_states() {
+        for (algorithm, digest) in [
+            (HashAlgorithm::SHA256, MessageDigest::sha256()),
+            (HashAlgorithm::SHA384, MessageDigest::sha384()),
+        ] {
+            let mut ctx = HASH_PROVIDER.create_hash(algorithm);
+            let mut input = Vec::new();
+            let mut output = Buf::new();
+            for chunk in [b"".as_slice(), b"a", b"bc", b"", b"def"] {
+                ctx.update(chunk);
+                input.extend_from_slice(chunk);
+                let expected = openssl::hash::hash(digest, &input).unwrap();
+                for _ in 0..2 {
+                    output.extend_from_slice(b"previous contents");
+                    ctx.clone_and_finalize(&mut output);
+                    assert_eq!(output.as_ref(), expected.as_ref());
+                }
+            }
+        }
+    }
 
     #[test]
     fn sha256_single_update() {

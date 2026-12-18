@@ -8,99 +8,125 @@ use dimpl::{CryptoError, CryptoOperation};
 
 use openssl::cipher::CipherRef;
 use openssl::cipher_ctx::CipherCtx;
+use zeroize::{Zeroize, Zeroizing};
 
-const AES_GCM_TAG_LEN: usize = 16;
+const AEAD_TAG_LEN: usize = 16;
 
 // ============================================================================
 // Shared AEAD helpers
 // ============================================================================
 
-/// Encrypt plaintext in-place using an AEAD cipher, appending the authentication tag.
-pub(super) fn aead_encrypt(
-    cipher: &CipherRef,
-    key: &[u8],
-    plaintext: &mut Buf,
-    aad: Aad,
-    nonce: Nonce,
-    tag_len: usize,
-) -> Result<(), CryptoError> {
-    debug_assert!(tag_len <= 16);
-
-    let mut ctx =
-        CipherCtx::new().map_err(|_| CryptoError::OperationFailed(CryptoOperation::Encrypt))?;
-
-    ctx.encrypt_init(Some(cipher), Some(key), Some(&nonce))
-        .map_err(|_| CryptoError::OperationFailed(CryptoOperation::Encrypt))?;
-
-    ctx.cipher_update(&aad, None)
-        .map_err(|_| CryptoError::OperationFailed(CryptoOperation::Encrypt))?;
-
-    // OpenSSL may write up to block_size extra bytes during cipher_update/cipher_final.
-    let mut ciphertext = vec![0u8; plaintext.len() + tag_len + 16];
-    let count = ctx
-        .cipher_update(plaintext, Some(&mut ciphertext))
-        .map_err(|_| CryptoError::OperationFailed(CryptoOperation::Encrypt))?;
-    let final_count = ctx
-        .cipher_final(&mut ciphertext[count..])
-        .map_err(|_| CryptoError::OperationFailed(CryptoOperation::Encrypt))?;
-
-    let ct_len = count + final_count;
-
-    let mut tag = [0u8; 16];
-    ctx.tag(&mut tag[..tag_len])
-        .map_err(|_| CryptoError::OperationFailed(CryptoOperation::Encrypt))?;
-
-    plaintext.clear();
-    plaintext.extend_from_slice(&ciphertext[..ct_len]);
-    plaintext.extend_from_slice(&tag[..tag_len]);
-    Ok(())
+pub(super) struct Aead {
+    cipher: fn() -> &'static CipherRef,
+    key: Zeroizing<[u8; 32]>,
+    key_len: usize,
+    encrypt_ctx: Option<CipherCtx>,
+    decrypt_ctx: Option<CipherCtx>,
+    staging: Zeroizing<Vec<u8>>,
 }
 
-/// Decrypt ciphertext in-place using an AEAD cipher, verifying the authentication tag.
-pub(super) fn aead_decrypt(
-    cipher: &CipherRef,
-    key: &[u8],
-    ciphertext: &mut TmpBuf,
-    aad: Aad,
-    nonce: Nonce,
-    tag_len: usize,
-) -> Result<(), CryptoError> {
-    if ciphertext.len() < tag_len {
-        return Err(CryptoError::CiphertextTooShort {
-            minimum: tag_len.min(u8::MAX as usize) as u8,
-            actual: ciphertext.len().min(u8::MAX as usize) as u8,
-        });
+impl Aead {
+    pub(super) fn new(cipher: fn() -> &'static CipherRef, key: &[u8]) -> Self {
+        let mut stored_key = Zeroizing::new([0; 32]);
+        stored_key[..key.len()].copy_from_slice(key);
+        Self {
+            cipher,
+            key: stored_key,
+            key_len: key.len(),
+            encrypt_ctx: None,
+            decrypt_ctx: None,
+            staging: Zeroizing::new(Vec::new()),
+        }
     }
 
-    let ct_len = ciphertext.len() - tag_len;
-    let (ct, tag) = ciphertext.as_ref().split_at(ct_len);
+    pub(super) fn encrypt(
+        &mut self,
+        plaintext: &mut Buf,
+        aad: Aad,
+        nonce: Nonce,
+    ) -> Result<(), CryptoError> {
+        let mut ctx = self.encrypt_ctx.take();
+        let result = (|| {
+            if let Some(ctx) = &mut ctx {
+                ctx.encrypt_init(None, None, Some(&nonce))?;
+            } else {
+                let mut new_ctx = CipherCtx::new()?;
+                new_ctx.encrypt_init(
+                    Some((self.cipher)()),
+                    Some(&self.key[..self.key_len]),
+                    Some(&nonce),
+                )?;
+                ctx = Some(new_ctx);
+            }
+            let ctx = ctx.as_mut().expect("initialized encryption context");
+            ctx.cipher_update(&aad, None)?;
 
-    let mut ctx =
-        CipherCtx::new().map_err(|_| CryptoError::OperationFailed(CryptoOperation::Decrypt))?;
+            // Retain capacity, not length, so small records after a large one
+            // do not need to wipe the entire high-water allocation.
+            let required = plaintext.len() + AEAD_TAG_LEN + 16;
+            self.staging.resize(required, 0);
+            let count = ctx.cipher_update(plaintext, Some(&mut self.staging))?;
+            let final_count = ctx.cipher_final(&mut self.staging[count..])?;
+            let ct_len = count + final_count;
+            ctx.tag(&mut self.staging[ct_len..ct_len + AEAD_TAG_LEN])?;
+            plaintext.clear();
+            plaintext.extend_from_slice(&self.staging[..ct_len + AEAD_TAG_LEN]);
+            Ok::<_, openssl::error::ErrorStack>(())
+        })();
+        self.staging.as_mut_slice().zeroize();
+        if result.is_ok() {
+            self.encrypt_ctx = ctx;
+        }
+        // Any failed operation drops its context, so recovery always starts fresh.
+        result.map_err(|_| CryptoError::OperationFailed(CryptoOperation::Encrypt))
+    }
 
-    ctx.decrypt_init(Some(cipher), Some(key), Some(&nonce))
-        .map_err(|_| CryptoError::OperationFailed(CryptoOperation::Decrypt))?;
-
-    ctx.cipher_update(&aad, None)
-        .map_err(|_| CryptoError::OperationFailed(CryptoOperation::Decrypt))?;
-
-    // OpenSSL may write up to block_size extra bytes during cipher_update/cipher_final.
-    let mut plaintext = vec![0u8; ct_len + 16];
-    let count = ctx
-        .cipher_update(ct, Some(&mut plaintext))
-        .map_err(|_| CryptoError::OperationFailed(CryptoOperation::Decrypt))?;
-
-    ctx.set_tag(tag)
-        .map_err(|_| CryptoError::OperationFailed(CryptoOperation::Decrypt))?;
-
-    let final_count = ctx
-        .cipher_final(&mut plaintext[count..])
-        .map_err(|_| CryptoError::OperationFailed(CryptoOperation::Decrypt))?;
-
-    let pt_len = count + final_count;
-    ciphertext.truncate(pt_len);
-    ciphertext.as_mut().copy_from_slice(&plaintext[..pt_len]);
-    Ok(())
+    pub(super) fn decrypt(
+        &mut self,
+        ciphertext: &mut TmpBuf,
+        aad: Aad,
+        nonce: Nonce,
+    ) -> Result<(), CryptoError> {
+        if ciphertext.len() < AEAD_TAG_LEN {
+            return Err(CryptoError::CiphertextTooShort {
+                minimum: AEAD_TAG_LEN as u8,
+                actual: ciphertext.len() as u8,
+            });
+        }
+        let ct_len = ciphertext.len() - AEAD_TAG_LEN;
+        let mut ctx = self.decrypt_ctx.take();
+        let result = (|| {
+            let (ct, tag) = ciphertext.as_ref().split_at(ct_len);
+            if let Some(ctx) = &mut ctx {
+                ctx.decrypt_init(None, None, Some(&nonce))?;
+            } else {
+                let mut new_ctx = CipherCtx::new()?;
+                new_ctx.decrypt_init(
+                    Some((self.cipher)()),
+                    Some(&self.key[..self.key_len]),
+                    Some(&nonce),
+                )?;
+                ctx = Some(new_ctx);
+            }
+            let ctx = ctx.as_mut().expect("initialized decryption context");
+            ctx.cipher_update(&aad, None)?;
+            ctx.set_tag(tag)?;
+            let required = ct_len + 16;
+            self.staging.resize(required, 0);
+            let count = ctx.cipher_update(ct, Some(&mut self.staging))?;
+            let final_count = ctx.cipher_final(&mut self.staging[count..])?;
+            let pt_len = count + final_count;
+            // Authentication must succeed before the caller's ciphertext changes.
+            ciphertext.truncate(pt_len);
+            ciphertext.as_mut().copy_from_slice(&self.staging[..pt_len]);
+            Ok::<_, openssl::error::ErrorStack>(())
+        })();
+        self.staging.as_mut_slice().zeroize();
+        if result.is_ok() {
+            self.decrypt_ctx = ctx;
+        }
+        result.map_err(|_| CryptoError::OperationFailed(CryptoOperation::Decrypt))
+    }
 }
 
 // ============================================================================
@@ -108,12 +134,8 @@ pub(super) fn aead_decrypt(
 // ============================================================================
 
 /// AES-GCM cipher implementation using OpenSSL.
-///
-/// Uses a fixed-size `[u8; 32]` buffer (the max AES key size) with a length
-/// field so the key lives on the stack and can be reliably zeroed on drop.
 struct AesGcm {
-    key: [u8; 32],
-    key_len: usize,
+    aead: Aead,
 }
 
 impl std::fmt::Debug for AesGcm {
@@ -129,46 +151,20 @@ impl AesGcm {
                 actual: key.len().min(u16::MAX as usize) as u16,
             });
         }
-        let mut buf = [0u8; 32];
-        buf[..key.len()].copy_from_slice(key);
-        Ok(Self {
-            key: buf,
-            key_len: key.len(),
-        })
-    }
-
-    fn key_bytes(&self) -> &[u8] {
-        &self.key[..self.key_len]
-    }
-
-    fn cipher(&self) -> &'static CipherRef {
-        if self.key_len == 16 {
-            openssl::cipher::Cipher::aes_128_gcm()
+        let cipher: fn() -> &'static CipherRef = if key.len() == 16 {
+            openssl::cipher::Cipher::aes_128_gcm
         } else {
-            openssl::cipher::Cipher::aes_256_gcm()
-        }
-    }
-}
-
-impl Drop for AesGcm {
-    fn drop(&mut self) {
-        for b in self.key.iter_mut() {
-            // SAFETY: Volatile write prevents the compiler from eliding this zeroing.
-            unsafe { std::ptr::write_volatile(b, 0) };
-        }
+            openssl::cipher::Cipher::aes_256_gcm
+        };
+        Ok(Self {
+            aead: Aead::new(cipher, key),
+        })
     }
 }
 
 impl Cipher for AesGcm {
     fn encrypt(&mut self, plaintext: &mut Buf, aad: Aad, nonce: Nonce) -> Result<(), CryptoError> {
-        aead_encrypt(
-            self.cipher(),
-            self.key_bytes(),
-            plaintext,
-            aad,
-            nonce,
-            AES_GCM_TAG_LEN,
-        )
+        self.aead.encrypt(plaintext, aad, nonce)
     }
 
     fn decrypt(
@@ -177,14 +173,7 @@ impl Cipher for AesGcm {
         aad: Aad,
         nonce: Nonce,
     ) -> Result<(), CryptoError> {
-        aead_decrypt(
-            self.cipher(),
-            self.key_bytes(),
-            ciphertext,
-            aad,
-            nonce,
-            AES_GCM_TAG_LEN,
-        )
+        self.aead.decrypt(ciphertext, aad, nonce)
     }
 }
 
@@ -210,7 +199,7 @@ impl SupportedDtls12CipherSuite for Aes128GcmSha256 {
     }
 
     fn tag_len(&self) -> usize {
-        AES_GCM_TAG_LEN
+        AEAD_TAG_LEN
     }
 
     fn create_cipher(&self, key: &[u8]) -> Result<Box<dyn Cipher>, CryptoError> {
@@ -240,7 +229,7 @@ impl SupportedDtls12CipherSuite for Aes256GcmSha384 {
     }
 
     fn tag_len(&self) -> usize {
-        AES_GCM_TAG_LEN
+        AEAD_TAG_LEN
     }
 
     fn create_cipher(&self, key: &[u8]) -> Result<Box<dyn Cipher>, CryptoError> {
@@ -373,6 +362,112 @@ mod tests {
     use dimpl::crypto::Cipher;
 
     use crate::dimpl_provider::test_utils::hex_to_vec as hex;
+    use foreign_types::ForeignType;
+
+    #[test]
+    fn aead_reuses_contexts_and_storage_across_records() {
+        check_reused_aead(
+            openssl::cipher::Cipher::aes_128_gcm,
+            openssl::symm::Cipher::aes_128_gcm(),
+            &[0x42; 16],
+        );
+        check_reused_aead(
+            openssl::cipher::Cipher::aes_256_gcm,
+            openssl::symm::Cipher::aes_256_gcm(),
+            &[0x42; 32],
+        );
+        #[cfg(not(any(feature = "fips140", osslconf = "OPENSSL_NO_CHACHA")))]
+        check_reused_aead(
+            openssl::cipher::Cipher::chacha20_poly1305,
+            openssl::symm::Cipher::chacha20_poly1305(),
+            &[0x42; 32],
+        );
+    }
+
+    fn check_reused_aead(
+        cipher: fn() -> &'static CipherRef,
+        reference: openssl::symm::Cipher,
+        key: &[u8],
+    ) {
+        let mut aead = Aead::new(cipher, key);
+        let mut encrypt_ctx = std::ptr::null_mut();
+        let mut decrypt_ctx = std::ptr::null_mut();
+        let mut staging = std::ptr::null();
+        for (index, size) in [2048, 0, 1, 16, 1200, 3, 0].into_iter().enumerate() {
+            let nonce = Nonce([index as u8; 12]);
+            let aad = Aad([index as u8; 13].into());
+            let plaintext = vec![index as u8; size];
+            let mut tag = [0; AEAD_TAG_LEN];
+            let mut expected = openssl::symm::encrypt_aead(
+                reference,
+                key,
+                Some(&nonce),
+                &aad,
+                &plaintext,
+                &mut tag,
+            )
+            .unwrap();
+            expected.extend_from_slice(&tag);
+            let mut buf = Buf::new();
+            buf.extend_from_slice(&plaintext);
+            aead.encrypt(&mut buf, aad.clone(), nonce).unwrap();
+            assert_eq!(buf.as_ref(), expected);
+            let mut backing = expected;
+            let mut ciphertext = TmpBuf::new(&mut backing);
+            aead.decrypt(&mut ciphertext, aad, nonce).unwrap();
+            assert_eq!(ciphertext.as_ref(), plaintext);
+            assert!(aead.staging.iter().all(|&b| b == 0));
+            let current_encrypt = aead.encrypt_ctx.as_ref().unwrap().as_ptr();
+            let current_decrypt = aead.decrypt_ctx.as_ref().unwrap().as_ptr();
+            let current_staging = aead.staging.as_ptr();
+            if index != 0 {
+                assert_eq!(current_encrypt, encrypt_ctx);
+                assert_eq!(current_decrypt, decrypt_ctx);
+                assert_eq!(current_staging, staging);
+            }
+            encrypt_ctx = current_encrypt;
+            decrypt_ctx = current_decrypt;
+            staging = current_staging;
+        }
+
+        let nonce = Nonce([0xff; 12]);
+        let aad = Aad([0x33; 13].into());
+        let mut record = Buf::new();
+        record.extend_from_slice(b"must remain hidden until authentication");
+        aead.encrypt(&mut record, aad.clone(), nonce).unwrap();
+        for tamper in 0..4 {
+            let mut invalid = record.as_ref().to_vec();
+            let mut bad_aad = aad.clone();
+            let mut bad_nonce = nonce;
+            match tamper {
+                0 => *invalid.last_mut().unwrap() ^= 1,
+                1 => invalid[0] ^= 1,
+                2 => bad_aad = Aad([0x34; 13].into()),
+                _ => bad_nonce = Nonce([0xfe; 12]),
+            }
+            let saved = invalid.clone();
+            let mut ciphertext = TmpBuf::new(&mut invalid);
+            assert!(aead.decrypt(&mut ciphertext, bad_aad, bad_nonce).is_err());
+            assert_eq!(ciphertext.as_ref(), saved);
+            assert!(aead.decrypt_ctx.is_none());
+            assert_eq!(aead.encrypt_ctx.as_ref().unwrap().as_ptr(), encrypt_ctx);
+            assert!(aead.staging.iter().all(|&b| b == 0));
+            let mut valid = record.as_ref().to_vec();
+            let mut ciphertext = TmpBuf::new(&mut valid);
+            aead.decrypt(&mut ciphertext, aad.clone(), nonce).unwrap();
+            assert_eq!(
+                ciphertext.as_ref(),
+                b"must remain hidden until authentication"
+            );
+            assert!(aead.staging.iter().all(|&b| b == 0));
+        }
+        let retained_ctx = aead.decrypt_ctx.as_ref().unwrap().as_ptr();
+        let mut short = [0x55; AEAD_TAG_LEN - 1];
+        let mut ciphertext = TmpBuf::new(&mut short);
+        assert!(aead.decrypt(&mut ciphertext, aad, nonce).is_err());
+        assert_eq!(ciphertext.as_ref(), [0x55; AEAD_TAG_LEN - 1]);
+        assert_eq!(aead.decrypt_ctx.as_ref().unwrap().as_ptr(), retained_ctx);
+    }
 
     #[test]
     fn aes128_gcm_encrypt_decrypt_roundtrip() {
@@ -390,7 +485,7 @@ mod tests {
             .unwrap();
 
         // Ciphertext should be plaintext_len + 16 (tag)
-        assert_eq!(buf.len(), plaintext.len() + AES_GCM_TAG_LEN);
+        assert_eq!(buf.len(), plaintext.len() + AEAD_TAG_LEN);
         // Should differ from plaintext
         assert_ne!(&buf.as_ref()[..plaintext.len()], &plaintext[..]);
 
@@ -557,7 +652,7 @@ mod tests {
         cipher
             .encrypt(&mut buf, Aad([0u8; 13].into()), nonce)
             .unwrap();
-        assert_eq!(buf.len(), AES_GCM_TAG_LEN);
+        assert_eq!(buf.len(), AEAD_TAG_LEN);
 
         let mut backing = buf.as_ref().to_vec();
         let mut tmp = TmpBuf::new(&mut backing);

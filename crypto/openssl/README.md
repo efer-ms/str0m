@@ -44,6 +44,15 @@ work in the application's provider configuration.
 ChaCha20 cipher suites are omitted when the system OpenSSL is built without
 ChaCha20 support, as on Azure Linux 3; AES-GCM suites remain available.
 
+The dimpl backend reuses per-key, direction-specific AEAD contexts and staging
+storage across records. Each record resets its nonce, AAD and authentication tag;
+failed operations discard their context before the next record. Decryption only
+updates caller buffers after authentication, and staging storage is wiped after
+every operation. Hash contexts retain incremental digest state and finalize
+cloned snapshots. ECDSA signatures and classical shared secrets use bounded
+temporary buffers, with shared secrets zeroized after copying to the caller.
+These optimizations do not change the crypto provider traits or wire formats.
+
 **FIPS note:** X25519MLKEM768 is also enabled with `fips140`. Although ML-KEM is
 standardized in FIPS 203, its X25519 component is not a FIPS-approved key exchange,
 so this hybrid is an exception to the feature's usual algorithm restrictions.

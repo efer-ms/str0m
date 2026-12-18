@@ -8,6 +8,7 @@ use dimpl::crypto::{ActiveKeyExchange, Buf, NamedGroup, SupportedKxGroup};
 use dimpl::{CryptoError, CryptoOperation};
 
 use openssl::pkey::PKey;
+use zeroize::Zeroizing;
 
 /// X25519 key exchange group.
 #[derive(Debug)]
@@ -71,12 +72,26 @@ impl ActiveKeyExchange for X25519KeyExchange {
             .set_peer(&peer_key)
             .map_err(|_| CryptoError::OperationFailed(CryptoOperation::CompleteKeyExchange))?;
 
-        let shared_secret = deriver
-            .derive_to_vec()
+        let mut shared_secret = Zeroizing::new([0; 32]);
+        let required = deriver
+            .len()
             .map_err(|_| CryptoError::OperationFailed(CryptoOperation::CompleteKeyExchange))?;
+        if required != shared_secret.len() {
+            return Err(CryptoError::OperationFailed(
+                CryptoOperation::CompleteKeyExchange,
+            ));
+        }
+        let written = deriver
+            .derive(shared_secret.as_mut())
+            .map_err(|_| CryptoError::OperationFailed(CryptoOperation::CompleteKeyExchange))?;
+        if written != shared_secret.len() {
+            return Err(CryptoError::OperationFailed(
+                CryptoOperation::CompleteKeyExchange,
+            ));
+        }
 
         out.clear();
-        out.extend_from_slice(&shared_secret);
+        out.extend_from_slice(shared_secret.as_ref());
         Ok(())
     }
 
@@ -118,10 +133,14 @@ mod tests {
 
     #[test]
     fn invalid_peer_key_rejected() {
-        let alice = X25519KeyExchange::new(Buf::new()).unwrap();
-        let mut out = Buf::new();
-        // Wrong length peer key
-        assert!(Box::new(alice).complete(&[0u8; 16], &mut out).is_err());
+        for peer in [&[0; 16][..], &[0; 32][..]] {
+            let alice = X25519KeyExchange::new(Buf::new()).unwrap();
+            let mut out = Buf::new();
+            out.extend_from_slice(b"preserved output");
+            // Both malformed and low-order points must leave output unchanged.
+            assert!(Box::new(alice).complete(peer, &mut out).is_err());
+            assert_eq!(out.as_ref(), b"preserved output");
+        }
     }
 
     /// Each X25519 key generation should produce a unique keypair.

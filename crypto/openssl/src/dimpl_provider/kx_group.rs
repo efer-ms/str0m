@@ -8,6 +8,7 @@ use openssl::bn::BigNumContext;
 use openssl::ec::{EcGroup, EcKey, EcPoint, PointConversionForm};
 use openssl::nid::Nid;
 use openssl::pkey::PKey;
+use zeroize::Zeroizing;
 
 /// Map a `NamedGroup` to the corresponding OpenSSL `Nid`.
 fn nid_for_group(group: NamedGroup) -> Result<Nid, CryptoError> {
@@ -102,12 +103,32 @@ impl ActiveKeyExchange for EcdhKeyExchange {
             .set_peer(&peer_pkey)
             .map_err(|_| CryptoError::OperationFailed(CryptoOperation::CompleteKeyExchange))?;
 
-        let shared_secret = deriver
-            .derive_to_vec()
+        let expected = ec_group.degree().div_ceil(8) as usize;
+        let mut shared_secret = Zeroizing::new([0; 48]);
+        let output = shared_secret
+            .get_mut(..expected)
+            .ok_or(CryptoError::OperationFailed(
+                CryptoOperation::CompleteKeyExchange,
+            ))?;
+        let required = deriver
+            .len()
             .map_err(|_| CryptoError::OperationFailed(CryptoOperation::CompleteKeyExchange))?;
+        if required != expected {
+            return Err(CryptoError::OperationFailed(
+                CryptoOperation::CompleteKeyExchange,
+            ));
+        }
+        let written = deriver
+            .derive(output)
+            .map_err(|_| CryptoError::OperationFailed(CryptoOperation::CompleteKeyExchange))?;
+        if written != expected {
+            return Err(CryptoError::OperationFailed(
+                CryptoOperation::CompleteKeyExchange,
+            ));
+        }
 
         out.clear();
-        out.extend_from_slice(&shared_secret);
+        out.extend_from_slice(output);
         Ok(())
     }
 
@@ -259,15 +280,19 @@ mod tests {
     fn p256_invalid_peer_key_rejected() {
         let alice = EcdhKeyExchange::new(NamedGroup::Secp256r1, Buf::new()).unwrap();
         let mut out = Buf::new();
+        out.extend_from_slice(b"preserved output");
         // Garbage peer key
         assert!(Box::new(alice).complete(&[0xffu8; 65], &mut out).is_err());
+        assert_eq!(out.as_ref(), b"preserved output");
     }
 
     #[test]
     fn p384_invalid_peer_key_rejected() {
         let alice = EcdhKeyExchange::new(NamedGroup::Secp384r1, Buf::new()).unwrap();
         let mut out = Buf::new();
+        out.extend_from_slice(b"preserved output");
         assert!(Box::new(alice).complete(&[0xffu8; 97], &mut out).is_err());
+        assert_eq!(out.as_ref(), b"preserved output");
     }
 
     /// Cross-group exchange should fail (P-256 key to P-384 peer).

@@ -9,7 +9,7 @@ use dimpl::crypto::{SupportedDtls13CipherSuite, TmpBuf};
 
 use openssl::cipher_ctx::CipherCtx;
 
-use super::cipher_suite::{aead_decrypt, aead_encrypt};
+use super::cipher_suite::Aead;
 
 const CHACHA20_POLY1305_TAG_LEN: usize = 16;
 const CHACHA20_POLY1305_KEY_LEN: usize = 32;
@@ -17,7 +17,7 @@ const CHACHA20_POLY1305_IV_LEN: usize = 12;
 
 /// ChaCha20-Poly1305 cipher implementation using OpenSSL.
 struct ChaCha20Poly1305 {
-    key: [u8; CHACHA20_POLY1305_KEY_LEN],
+    aead: Aead,
 }
 
 impl std::fmt::Debug for ChaCha20Poly1305 {
@@ -28,34 +28,20 @@ impl std::fmt::Debug for ChaCha20Poly1305 {
 
 impl ChaCha20Poly1305 {
     fn new(key: &[u8]) -> Result<Self, CryptoError> {
-        let key: [u8; CHACHA20_POLY1305_KEY_LEN] =
-            key.try_into()
-                .map_err(|_| CryptoError::InvalidChacha20Poly1305KeySize {
-                    actual: key.len().min(u16::MAX as usize) as u16,
-                })?;
-        Ok(Self { key })
-    }
-}
-
-impl Drop for ChaCha20Poly1305 {
-    fn drop(&mut self) {
-        for b in self.key.iter_mut() {
-            // SAFETY: Volatile write prevents the compiler from eliding this zeroing.
-            unsafe { std::ptr::write_volatile(b, 0) };
+        if key.len() != CHACHA20_POLY1305_KEY_LEN {
+            return Err(CryptoError::InvalidChacha20Poly1305KeySize {
+                actual: key.len().min(u16::MAX as usize) as u16,
+            });
         }
+        Ok(Self {
+            aead: Aead::new(openssl::cipher::Cipher::chacha20_poly1305, key),
+        })
     }
 }
 
 impl Cipher for ChaCha20Poly1305 {
     fn encrypt(&mut self, plaintext: &mut Buf, aad: Aad, nonce: Nonce) -> Result<(), CryptoError> {
-        aead_encrypt(
-            openssl::cipher::Cipher::chacha20_poly1305(),
-            &self.key,
-            plaintext,
-            aad,
-            nonce,
-            CHACHA20_POLY1305_TAG_LEN,
-        )
+        self.aead.encrypt(plaintext, aad, nonce)
     }
 
     fn decrypt(
@@ -64,14 +50,7 @@ impl Cipher for ChaCha20Poly1305 {
         aad: Aad,
         nonce: Nonce,
     ) -> Result<(), CryptoError> {
-        aead_decrypt(
-            openssl::cipher::Cipher::chacha20_poly1305(),
-            &self.key,
-            ciphertext,
-            aad,
-            nonce,
-            CHACHA20_POLY1305_TAG_LEN,
-        )
+        self.aead.decrypt(ciphertext, aad, nonce)
     }
 }
 
