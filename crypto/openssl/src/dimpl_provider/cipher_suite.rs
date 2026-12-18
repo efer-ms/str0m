@@ -85,13 +85,11 @@ impl Aead {
         let ct_len = ciphertext.len() - AEAD_TAG_LEN;
         let (data, tag) = ciphertext.as_mut().split_at_mut(ct_len);
         let mut ctx = self.decrypt_ctx.take();
-        let mut transformed = false;
         let result = (|| {
             let ctx = self.init_ctx(&mut ctx, Direction::Decrypt, &nonce)?;
             ctx.cipher_update(&aad, None)?;
             ctx.set_tag(tag)?;
             transform_in_place(ctx, data)?;
-            transformed = true;
             ctx.cipher_final(&mut [])
         })();
         if result.is_ok() {
@@ -99,8 +97,8 @@ impl Aead {
             ciphertext.truncate(ct_len);
             return Ok(());
         }
-        // Unauthenticated plaintext must never remain visible to the caller.
-        self.restore(transformed, &nonce, data);
+        // Dimpl discards failed records. Never return unauthenticated plaintext.
+        ciphertext.as_mut().zeroize();
         Err(CryptoError::OperationFailed(CryptoOperation::Decrypt))
     }
 
@@ -167,11 +165,22 @@ fn transform_in_place(
 ) -> Result<(), openssl::error::ErrorStack> {
     let len = data.len();
     // Stream-mode AEADs emit exactly as many bytes as they consume.
-    let written = ctx.cipher_update_inplace(data, len)?;
-    if written != len {
-        return Err(openssl::error::ErrorStack::get());
+    let result = ctx.cipher_update_inplace(data, len);
+    check_update(data, result)
+}
+
+fn check_update(
+    data: &mut [u8],
+    result: Result<usize, openssl::error::ErrorStack>,
+) -> Result<(), openssl::error::ErrorStack> {
+    // A provider may have written a prefix even when it reports failure.
+    match result {
+        Ok(written) if written == data.len() => Ok(()),
+        other => {
+            data.zeroize();
+            Err(other.err().unwrap_or_else(openssl::error::ErrorStack::get))
+        }
     }
-    Ok(())
 }
 
 // ============================================================================
@@ -458,7 +467,16 @@ mod tests {
     use foreign_types::ForeignType;
 
     #[test]
-    fn aead_reuses_contexts_and_storage_across_records() {
+    fn incomplete_updates_wipe_the_entire_payload() {
+        for result in [Ok(1), Err(openssl::error::ErrorStack::get())] {
+            let mut data = *b"partial";
+            assert!(check_update(&mut data, result).is_err());
+            assert_eq!(data, [0; 7]);
+        }
+    }
+
+    #[test]
+    fn aead_reuses_contexts_across_records() {
         check_reused_aead(
             openssl::cipher::Cipher::aes_128_gcm,
             openssl::symm::Cipher::aes_128_gcm(),
@@ -533,10 +551,10 @@ mod tests {
                 2 => bad_aad = Aad([0x34; 13].into()),
                 _ => bad_nonce = Nonce([0xfe; 12]),
             }
-            let saved = invalid.clone();
             let mut ciphertext = TmpBuf::new(&mut invalid);
             assert!(aead.decrypt(&mut ciphertext, bad_aad, bad_nonce).is_err());
-            assert_eq!(ciphertext.as_ref(), saved);
+            assert_eq!(ciphertext.len(), record.len());
+            assert!(ciphertext.as_ref().iter().all(|&byte| byte == 0));
             assert!(aead.decrypt_ctx.is_none());
             assert_eq!(aead.encrypt_ctx.as_ref().unwrap().as_ptr(), encrypt_ctx);
             let mut valid = record.as_ref().to_vec();

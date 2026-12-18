@@ -505,15 +505,7 @@ mod tests {
         assert!(!names.contains(&NamedGroup::X25519));
         #[cfg(ossl300)]
         {
-            let hybrid = &super::super::x25519_mlkem768::KX_GROUP_X25519_MLKEM768;
-            if key_type_available(c"X25519") && key_type_available(c"ML-KEM-768") {
-                let client = hybrid.start_exchange(Buf::new()).unwrap();
-                let mut server_share = Buf::new();
-                let mut server_secret = Buf::new();
-                hybrid
-                    .complete_exchange(client.pub_key(), &mut server_share, &mut server_secret)
-                    .unwrap();
-                client.complete(&server_share, &mut Buf::new()).unwrap();
+            if key_type_available(c"X25519") && super::super::x25519_mlkem768::is_available() {
                 assert_eq!(names[0], NamedGroup::X25519MLKEM768);
             } else {
                 assert!(!names.contains(&NamedGroup::X25519MLKEM768));

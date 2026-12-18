@@ -86,7 +86,10 @@ impl SupportedKxGroup for X25519MlKem768 {
         )?;
 
         let x25519 = KX_GROUP_X25519.start_exchange(Buf::new())?;
-        let x25519_public = x25519.pub_key().to_vec();
+        let x25519_public: [u8; X25519_LEN] = x25519
+            .pub_key()
+            .try_into()
+            .map_err(|_| CryptoError::OperationFailed(CryptoOperation::ComputePublicKey))?;
         complete_x25519(x25519, x25519_key, kem_secret.as_ref(), shared_secret)?;
         public_key.clear();
         public_key.extend_from_slice(&ciphertext);
@@ -235,11 +238,6 @@ impl std::fmt::Debug for HybridKeyExchange {
 mod tests {
     use super::*;
 
-    fn hybrid_available() -> bool {
-        super::super::kx_group::key_type_available(c"X25519")
-            && super::super::kx_group::key_type_available(c"ML-KEM-768")
-    }
-
     #[test]
     fn availability_is_cached() {
         const CHILD_ENV: &str = "STR0M_TEST_HYBRID_CACHE";
@@ -271,9 +269,19 @@ mod tests {
             });
             assert_eq!(check_available().is_ok(), !initially_available);
             assert_eq!(is_available(), initially_available);
+            if !initially_available {
+                // X25519 works again, but the failed hybrid probe is still cached.
+                let groups = super::super::kx_group::kx_groups();
+                assert!(groups.iter().any(|g| g.name() == NamedGroup::Secp256r1));
+                assert!(
+                    !groups
+                        .iter()
+                        .any(|g| g.name() == NamedGroup::X25519MLKEM768)
+                );
+            }
             return;
         }
-        if !hybrid_available() {
+        if !is_available() {
             return;
         }
         // Provider properties are process-global; isolate changes from parallel tests.
@@ -292,7 +300,7 @@ mod tests {
 
     #[test]
     fn provider_key_generation() {
-        if !hybrid_available() {
+        if !is_available() {
             return;
         }
         let first = generate_decapsulation_key()
@@ -310,7 +318,7 @@ mod tests {
 
     #[test]
     fn roundtrip() {
-        if !hybrid_available() {
+        if !is_available() {
             return;
         }
         let client = KX_GROUP_X25519_MLKEM768.start_exchange(Buf::new()).unwrap();
@@ -329,7 +337,7 @@ mod tests {
 
     #[test]
     fn invalid_shares_leave_outputs_unchanged() {
-        if !hybrid_available() {
+        if !is_available() {
             return;
         }
         for len in [
@@ -366,7 +374,7 @@ mod tests {
 
     #[test]
     fn noncanonical_kem_key_is_rejected() {
-        if !hybrid_available() {
+        if !is_available() {
             return;
         }
         let client = KX_GROUP_X25519_MLKEM768.start_exchange(Buf::new()).unwrap();

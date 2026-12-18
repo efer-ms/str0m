@@ -38,7 +38,9 @@ Classical groups also remain available for older peers and DTLS 1.2.
 
 Validated dimpl configurations are reused from a synchronized, process-wide cache
 of up to eight MTU/test-mode combinations, avoiding repeated crypto self-tests
-during connection setup. Eviction does not affect existing connections. Configure
+during connection setup. Validation runs outside the cache lock, so a new
+configuration does not block hits or validation for other keys. Eviction does
+not affect existing connections. Configure
 OpenSSL providers and default properties consistently across threads before the
 first connection and keep them unchanged afterward; cached configurations are not
 revalidated when provider settings change. Certificates, connection RNGs and
@@ -56,9 +58,10 @@ ChaCha20 support, as on Azure Linux 3; AES-GCM suites remain available.
 The dimpl backend reuses per-key, direction-specific AEAD contexts across records
 and encrypts and decrypts records in place. Each record resets its nonce, AAD and
 authentication tag; failed operations discard their context before the next record.
-GCM and ChaCha20-Poly1305 transform data with a keystream that depends only on the
-key and nonce, so a failed operation reapplies it to restore the caller's original
-bytes and never exposes unauthenticated plaintext. DTLS 1.3 record-number masks
+Failed in-place updates wipe potentially modified payloads. Decryption failures
+wipe the entire record, including the tag, rather than reconstructing ciphertext.
+Records too short to contain a tag are rejected without modification.
+DTLS 1.3 record-number masks
 re-key a cached per-thread cipher context instead of creating one per record.
 On OpenSSL 3, ECDHE keys are generated and imported as provider-native keys. Hash
 contexts retain incremental digest state and finalize cloned snapshots. ECDSA

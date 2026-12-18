@@ -1,7 +1,7 @@
 //! DTLS implementation using OpenSSL via dimpl.
 
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Instant;
 
 use str0m_proto::crypto::dtls::DtlsImplError;
@@ -55,71 +55,114 @@ impl DtlsProvider for OsslDtlsProvider {
 }
 
 fn dtls_config(mtu: Option<usize>, deterministic: bool) -> Result<Arc<dimpl::Config>, CryptoError> {
-    static CACHE: OnceLock<Mutex<ConfigCache>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(ConfigCache::default()));
-    lock_cache(cache).get_or_build(mtu, deterministic)
+    static CACHE: OnceLock<ConfigCache> = OnceLock::new();
+    CACHE
+        .get_or_init(ConfigCache::default)
+        .get_or_build(mtu, deterministic)
 }
 
-fn lock_cache(cache: &Mutex<ConfigCache>) -> MutexGuard<'_, ConfigCache> {
-    // The cache only changes after a successful build, so a panic during
-    // validation cannot leave it inconsistent.
-    cache.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-// Config contains no connection RNG, certificates or ephemeral keys.
 #[derive(Default)]
-struct ConfigCache {
-    configs: VecDeque<Arc<dimpl::Config>>,
-    default_mtu: Option<usize>,
-}
+struct ConfigCache(Mutex<CacheState>);
 
 impl ConfigCache {
     fn get_or_build(
-        &mut self,
+        &self,
         mtu: Option<usize>,
         deterministic: bool,
     ) -> Result<Arc<dimpl::Config>, CryptoError> {
         let rng_seed = deterministic.then_some(TEST_RNG_SEED);
-        if let Some(config) = self.find(mtu.or(self.default_mtu), rng_seed) {
-            return Ok(config);
-        }
+        self.get_or_init(mtu, rng_seed, || build_config(mtu, rng_seed))
+    }
 
-        // ICE verifies return routability before DTLS, making server cookies redundant.
-        let mut builder = dimpl::Config::builder().use_server_cookie(false);
-        if let Some(mtu) = mtu {
-            builder = builder.mtu(mtu);
+    fn get_or_init(
+        &self,
+        mtu: Option<usize>,
+        rng_seed: Option<u64>,
+        build: impl FnOnce() -> Result<Arc<dimpl::Config>, CryptoError>,
+    ) -> Result<Arc<dimpl::Config>, CryptoError> {
+        let gate = {
+            let mut state = self.lock();
+            let effective = mtu.or(state.default_mtu);
+            if let Some(config) = state.find(effective, rng_seed) {
+                return Ok(config);
+            }
+            state.build_gate(effective, rng_seed)
+        };
+
+        // Wait only for builds of this key, never with the cache locked.
+        let _building = gate.lock().unwrap_or_else(PoisonError::into_inner);
+        {
+            let state = self.lock();
+            if let Some(config) = state.find(mtu.or(state.default_mtu), rng_seed) {
+                return Ok(config);
+            }
         }
-        if let Some(seed) = rng_seed {
-            builder = builder.dangerously_set_rng_seed(seed);
-        }
-        // Serialize misses so concurrent connections validate a configuration only once.
-        let config = builder
-            .with_crypto_provider(crate::dimpl_provider::default_provider())
-            .build()
-            .map_err(|e| CryptoError::Other(format!("dimpl config creation failed: {e}")))?;
-        let effective_mtu = config.mtu();
+        let config = build()?;
+        let mut state = self.lock();
         if mtu.is_none() {
-            self.default_mtu = Some(effective_mtu);
+            state.default_mtu = Some(config.mtu());
         }
-        // Learn the upstream default without hardcoding it, including when an
-        // explicitly requested default MTU was cached before the first None.
-        if let Some(config) = self.find(Some(effective_mtu), rng_seed) {
-            return Ok(config);
+        // None and an explicit default can race before we learn dimpl's MTU.
+        if let Some(existing) = state.find(Some(config.mtu()), rng_seed) {
+            return Ok(existing);
         }
-        let config = Arc::new(config);
-        if self.configs.len() == MAX_CACHED_CONFIGS {
-            self.configs.pop_front();
+        if state.configs.len() == MAX_CACHED_CONFIGS {
+            state.configs.pop_front();
         }
-        self.configs.push_back(config.clone());
+        state.configs.push_back(config.clone());
         Ok(config)
     }
 
+    fn lock(&self) -> MutexGuard<'_, CacheState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+// Config contains no connection RNG, certificates or ephemeral keys.
+#[derive(Default)]
+struct CacheState {
+    configs: VecDeque<Arc<dimpl::Config>>,
+    default_mtu: Option<usize>,
+    builds: HashMap<ConfigKey, Weak<Mutex<()>>>,
+}
+
+type ConfigKey = (Option<usize>, Option<u64>);
+
+impl CacheState {
     fn find(&self, mtu: Option<usize>, rng_seed: Option<u64>) -> Option<Arc<dimpl::Config>> {
         self.configs
             .iter()
             .find(|config| Some(config.mtu()) == mtu && config.rng_seed() == rng_seed)
             .cloned()
     }
+
+    fn build_gate(&mut self, mtu: Option<usize>, seed: Option<u64>) -> Arc<Mutex<()>> {
+        // Only builders and waiters own gates, including on failure or unwind.
+        self.builds.retain(|_, gate| gate.strong_count() != 0);
+        let slot = self.builds.entry((mtu, seed)).or_default();
+        if let Some(gate) = slot.upgrade() {
+            return gate;
+        }
+        let gate = Arc::new(Mutex::new(()));
+        *slot = Arc::downgrade(&gate);
+        gate
+    }
+}
+
+fn build_config(mtu: Option<usize>, seed: Option<u64>) -> Result<Arc<dimpl::Config>, CryptoError> {
+    // ICE verifies return routability before DTLS, making server cookies redundant.
+    let mut builder = dimpl::Config::builder().use_server_cookie(false);
+    if let Some(mtu) = mtu {
+        builder = builder.mtu(mtu);
+    }
+    if let Some(seed) = seed {
+        builder = builder.dangerously_set_rng_seed(seed);
+    }
+    builder
+        .with_crypto_provider(crate::dimpl_provider::default_provider())
+        .build()
+        .map(Arc::new)
+        .map_err(|e| CryptoError::Other(format!("dimpl config creation failed: {e}")))
 }
 
 const TEST_RNG_SEED: u64 = 42;
@@ -189,7 +232,7 @@ mod tests {
 
     #[test]
     fn config_cache_reuses_effective_mtu_and_separates_test_mode() {
-        let mut cache = ConfigCache::default();
+        let cache = ConfigCache::default();
         let default = cache.get_or_build(None, false).unwrap();
         assert!(Arc::ptr_eq(
             &default,
@@ -208,7 +251,7 @@ mod tests {
         assert_eq!(different_mtu.mtu(), default.mtu() + 1);
         assert!(!Arc::ptr_eq(&default, &different_mtu));
 
-        let mut explicit_first = ConfigCache::default();
+        let explicit_first = ConfigCache::default();
         let explicit = explicit_first
             .get_or_build(Some(default.mtu()), false)
             .unwrap();
@@ -216,47 +259,47 @@ mod tests {
             &explicit,
             &explicit_first.get_or_build(None, false).unwrap()
         ));
-        assert_eq!(explicit_first.configs.len(), 1);
+        assert_eq!(explicit_first.lock().configs.len(), 1);
     }
 
     #[test]
     fn config_cache_evicts_without_invalidating_live_configs() {
-        let mut cache = ConfigCache::default();
+        let cache = ConfigCache::default();
         let first = cache.get_or_build(None, false).unwrap();
         for offset in 1..=MAX_CACHED_CONFIGS {
             cache
                 .get_or_build(Some(first.mtu() + offset), false)
                 .unwrap();
         }
-        assert_eq!(cache.configs.len(), MAX_CACHED_CONFIGS);
+        assert_eq!(cache.lock().configs.len(), MAX_CACHED_CONFIGS);
         let replacement = cache.get_or_build(None, false).unwrap();
         assert!(!Arc::ptr_eq(&first, &replacement));
         assert_eq!(first.mtu(), replacement.mtu());
-        assert_eq!(cache.configs.len(), MAX_CACHED_CONFIGS);
+        assert_eq!(cache.lock().configs.len(), MAX_CACHED_CONFIGS);
     }
 
     #[test]
     fn config_cache_does_not_cache_failed_builds() {
-        let mut cache = ConfigCache::default();
+        let cache = ConfigCache::default();
         for _ in 0..2 {
             let error = cache.get_or_build(Some(0), false).unwrap_err();
             assert!(error.to_string().contains("dimpl config creation failed"));
-            assert!(cache.configs.is_empty());
-            assert!(cache.default_mtu.is_none());
+            assert!(cache.lock().configs.is_empty());
+            assert!(cache.lock().default_mtu.is_none());
         }
         assert!(cache.get_or_build(None, false).is_ok());
     }
 
     #[test]
     fn config_cache_shares_concurrent_initialization() {
-        let cache = Mutex::new(ConfigCache::default());
+        let cache = ConfigCache::default();
         let barrier = std::sync::Barrier::new(4);
         let configs = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..4)
                 .map(|_| {
                     scope.spawn(|| {
                         barrier.wait();
-                        cache.lock().unwrap().get_or_build(None, false).unwrap()
+                        cache.get_or_build(None, false).unwrap()
                     })
                 })
                 .collect();
@@ -269,15 +312,36 @@ mod tests {
     }
 
     #[test]
+    fn validation_does_not_block_other_configurations() {
+        let cache = ConfigCache::default();
+        let cached = cache.get_or_build(None, false).unwrap();
+        let mtu = Some(cached.mtu() + 1);
+        cache
+            .get_or_init(mtu, None, || {
+                let mut state = cache.0.try_lock().expect("validation holds cache lock");
+                let current = state.build_gate(mtu, None);
+                assert!(current.try_lock().is_err());
+                let other = state.build_gate(mtu, Some(TEST_RNG_SEED));
+                assert!(other.try_lock().is_ok());
+                drop(state);
+                assert!(Arc::ptr_eq(&cached, &cache.get_or_build(None, false)?));
+                build_config(mtu, None)
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn config_cache_recovers_after_panicking_build() {
-        let cache = Mutex::new(ConfigCache::default());
-        let cached = cache.lock().unwrap().get_or_build(None, false).unwrap();
+        let cache = ConfigCache::default();
+        let cached = cache.get_or_build(None, false).unwrap();
+        let mtu = Some(cached.mtu() + 1);
+        let gate = cache.lock().build_gate(mtu, None);
         let poisoned = std::panic::catch_unwind(|| {
-            let _guard = cache.lock().unwrap();
-            panic!("simulated provider panic during validation");
+            cache.get_or_init(mtu, None, || panic!("simulated validation panic"))
         });
-        assert!(poisoned.is_err() && cache.is_poisoned());
-        let reused = lock_cache(&cache).get_or_build(None, false).unwrap();
+        assert!(poisoned.is_err() && gate.is_poisoned());
+        assert!(cache.get_or_build(mtu, false).is_ok());
+        let reused = cache.get_or_build(None, false).unwrap();
         assert!(Arc::ptr_eq(&cached, &reused));
     }
 }
