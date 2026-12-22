@@ -234,8 +234,7 @@ impl<'a> DirectApi<'a> {
         let exts = self.rtc.session.exts.cloned_with_type(kind.is_audio());
         let m = Media::from_direct_api(mid, next_index, kind, exts);
 
-        self.rtc.session.medias.push(m);
-        self.rtc.session.medias.last_mut().unwrap()
+        self.rtc.session.add_media(m)
     }
 
     /// Remove `Media`.
@@ -384,26 +383,10 @@ impl<'a> DirectApi<'a> {
         new_rtx: Option<Ssrc>,
     ) -> Option<&mut StreamTx> {
         let midrid = MidRid(mid, rid);
-
-        // Find the stream by mid/rid
-        let stream = self.rtc.session.streams.stream_tx_by_midrid(midrid)?;
-
-        // Don't change to the same SSRC
-        if stream.ssrc() == new_ssrc {
-            return None;
-        }
-
-        // If the stream has an RTX SSRC, New RTX must be provided and differ.
-        // But it is allowed to start or turn off RTX.
-        if stream.rtx().is_some() && stream.rtx() == new_rtx {
-            return None;
-        }
-
-        // Reset the stream with the new SSRC and RTX
-        stream.reset_ssrc(new_ssrc, new_rtx);
-
-        // Return a reference to the updated stream
-        Some(stream)
+        self.rtc
+            .session
+            .streams
+            .reset_stream_tx(midrid, new_ssrc, new_rtx)
     }
 
     /// Send a Picture Loss Indication (PLI, PT=206 FMT=1) for a media stream,
