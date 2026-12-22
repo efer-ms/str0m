@@ -19,7 +19,7 @@ use crate::media::Media;
 use crate::media::{KeyframeRequestKind, MID_PROBE};
 use crate::media::{MediaAdded, MediaChanged};
 use crate::pacer::PacerControl;
-use crate::pacer::{Pacer, PacerImpl};
+use crate::pacer::PacerImpl;
 use crate::packet::{RedBlock, RedDecoder, red_same_pt_blocks};
 use crate::poll::Wake;
 use crate::rtp::{Extension, RawPacket};
@@ -68,6 +68,14 @@ pub(crate) struct Session {
     // Notice the fields are maybe not in m-line index order since the app
     // might be spliced in somewhere.
     pub medias: Vec<Media>,
+
+    /// Conservative sticky flags to skip empty scans in `poll_event`.
+    has_media_events: bool,
+    has_tx_events: bool,
+    has_rx_events: bool,
+
+    /// Cached result of `probe_media()`; `None` means dirty and must be recomputed.
+    cached_probe_media: Option<Option<(Mid, Pt)>>,
 
     // The actual RTP encoded streams.
     pub streams: Streams,
@@ -196,6 +204,10 @@ impl Session {
         Session {
             id,
             medias: vec![],
+            has_media_events: false,
+            has_tx_events: false,
+            has_rx_events: false,
+            cached_probe_media: None,
             streams: Streams::new(enable_stats, *config.mtu.end(), config.pause_threshold),
             app: None,
             reordering_size_audio: config.reordering_size_audio,
@@ -305,7 +317,7 @@ impl Session {
 
         let do_nack = now >= self.nack_at().unwrap_or(not_happening());
 
-        self.streams.handle_timeout(
+        let any_paused = self.streams.handle_timeout(
             now,
             sender_ssrc,
             do_nack,
@@ -316,6 +328,9 @@ impl Session {
             },
             &mut self.feedback_tx,
         );
+        if any_paused {
+            self.has_rx_events = true;
+        }
 
         // Flush any pending RRTRs as a DLRR alongside the Sender Report compound packet.
         // We piggyback on the SR cadence so the DLRR doesn't generate extra standalone
@@ -372,7 +387,11 @@ impl Session {
         // sending media section has both a transport sequence extension and a
         // payload type supporting TWCC feedback. No prior media packet or RTX
         // stream is required. The Direct API uses its configured capabilities.
-        let probe_media = self.srtp_tx.as_ref().and_then(|_| self.probe_media());
+        let probe_media = if self.srtp_tx.is_some() {
+            self.probe_media()
+        } else {
+            None
+        };
         let do_probe = probe_media.is_some();
         let bwe = self.bwe.as_mut()?;
 
@@ -387,10 +406,10 @@ impl Session {
             }
         }
 
-        // Check if active probe just completed
+        // Check if active probe just completed; update_queue_state observes the
+        // resulting probe_media transition and resyncs padding eligibility.
         if let Some(cluster_id) = self.pacer.check_probe_complete(now) {
             bwe.end_probe(now, cluster_id);
-            self.streams.set_probe_media(None);
         }
         probe_media
     }
@@ -402,26 +421,60 @@ impl Session {
             return;
         }
 
-        let probe_media = probe_media.filter(|_| self.pacer.active_cluster().is_some());
-        self.streams.set_probe_media(probe_media);
-        let medias = &self.medias;
-        let codecs = &self.codec_config;
-        let iter = self.streams.send_queue_states(now, |mid, pt| {
-            // Reuse the already-validated fallback binding when it matches.
-            probe_media == Some((mid, pt))
-                || medias
-                    .iter()
-                    .find(|m| m.mid() == mid)
-                    .is_some_and(|media| Self::probe_pt(media, codecs, Some(pt)).is_some())
-        });
+        let padding_request = match &mut self.pacer {
+            PacerImpl::Null(pacer) => {
+                let stale = pacer.begin_timeout(now);
+                self.streams
+                    .update_dirty_tx_states(now, stale, |ssrc, midrid, count| {
+                        pacer.update_queue(ssrc, midrid, count);
+                    });
+                return;
+            }
+            PacerImpl::LeakyBucket(pacer) => {
+                let probe_media = probe_media.filter(|_| pacer.active_cluster().is_some());
+                let probe_changed = self.streams.set_probe_media(probe_media);
+                let medias = &self.medias;
+                let codecs = &self.codec_config;
+                let can_probe = |mid, pt| {
+                    // Reuse the already-validated fallback binding when it matches.
+                    probe_media == Some((mid, pt))
+                        || medias
+                            .iter()
+                            .find(|m| m.mid() == mid)
+                            .is_some_and(|media| Self::probe_pt(media, codecs, Some(pt)).is_some())
+                };
+                if probe_changed {
+                    pacer.reset_queues();
+                    for (key, state) in self.streams.send_queue_states_with_ssrc(now, can_probe) {
+                        pacer.update_queue(key, state);
+                    }
+                } else {
+                    self.streams.update_dirty_tx_queue_states(
+                        now,
+                        probe_media.is_some(),
+                        can_probe,
+                        |ssrc, maybe_state| match maybe_state {
+                            Some(state) => pacer.update_queue(Some(ssrc), state),
+                            None => pacer.remove_queue(Some(ssrc)),
+                        },
+                    );
+                    if probe_media.is_some() {
+                        let use_for_padding = !pacer.has_media_padding();
+                        let state = self.streams.probe_queue_state(now, use_for_padding);
+                        pacer.update_queue(None, state);
+                    }
+                }
+                pacer.finish_timeout(now)
+            }
+        };
 
-        let Some(padding_request) = self.pacer.handle_timeout(now, iter) else {
+        let Some(padding_request) = padding_request else {
             return;
         };
 
         let stream = self
             .streams
-            .stream_tx_by_midrid(padding_request.midrid)
+            .stream_tx_for_padding(padding_request.ssrc, padding_request.midrid)
             .expect("pacer to use an existing stream");
 
         stream.generate_padding(padding_request.padding);
@@ -429,10 +482,19 @@ impl Session {
 
     // Use a negotiated PT and MID so browser transports can route the packet to
     // their receive-side congestion controller before discarding the empty payload.
-    fn probe_media(&self) -> Option<(Mid, Pt)> {
-        self.medias.iter().find_map(|media| {
+    fn probe_media(&mut self) -> Option<(Mid, Pt)> {
+        if let Some(cached) = self.cached_probe_media {
+            return cached;
+        }
+        let computed = self.medias.iter().find_map(|media| {
             Self::probe_pt(media, &self.codec_config, None).map(|pt| (media.mid(), pt))
-        })
+        });
+        self.cached_probe_media = Some(computed);
+        computed
+    }
+
+    pub(crate) fn invalidate_probe_media(&mut self) {
+        self.cached_probe_media = None;
     }
 
     // A regular padding source needs feedback for its actual payload type;
@@ -657,7 +719,7 @@ impl Session {
             }
         };
 
-        let mut stream = mapped.and_then(|(_, ssrc)| self.streams.stream_rx(&ssrc));
+        let mut stream = mapped.and_then(|(_, ssrc)| self.streams.stream_rx_for_rtp(&ssrc));
         let maybe_params = if header.ssrc.is_probe() {
             self.probe_payload_params.as_ref()
         } else {
@@ -760,7 +822,7 @@ impl Session {
         // like A -> B -> A. When we go back to A, we must keep the ROC.
         update_max_seq(&mut self.max_rx_seq_lookup, header.ssrc, seq_no);
 
-        let Some(stream) = stream else {
+        let Some(mut stream) = stream else {
             return;
         };
         // A receive stream exists only when MID/SSRC mapping succeeded.
@@ -769,6 +831,9 @@ impl Session {
         // Register reception in nack registers.
         let receipt_outer =
             stream.update_register(now, &header, clock_rate, is_repair, seq_no, is_repair);
+        if receipt_outer.unpaused {
+            self.has_rx_events = true;
+        }
 
         // RED-recovered packets (frame mode) are collected here and delivered after the
         // primary, filling single-packet losses from the next packet's redundancy.
@@ -1007,14 +1072,23 @@ impl Session {
             }
 
             if fb.is_for_rx() {
-                let Some(stream) = self.streams.stream_rx(&fb.ssrc()) else {
+                let Some(stream) = self.streams.stream_rx_for_rtcp(&fb.ssrc()) else {
                     continue;
                 };
+                if matches!(fb, RtcpFb::SenderInfo(_)) {
+                    self.has_rx_events = true;
+                }
                 stream.handle_rtcp(now, fb);
             } else {
+                if matches!(fb, RtcpFb::SrReq(_)) {
+                    self.streams.invalidate_sr_cache();
+                }
                 let Some(stream) = self.streams.stream_tx(&fb.ssrc()) else {
                     continue;
                 };
+                if matches!(fb, RtcpFb::Pli(_) | RtcpFb::Fir(_) | RtcpFb::Remb(_)) {
+                    self.has_tx_events = true;
+                }
                 stream.handle_rtcp(now, fb);
             }
         }
@@ -1079,35 +1153,55 @@ impl Session {
 
         // This must be before pending_packet.take() since we need to emit the unpaused event
         // before the first packet causing the unpause.
-        if let Some(paused) = self.streams.poll_stream_paused() {
+        if self.has_rx_events
+            && let Some(paused) = self.streams.poll_stream_paused()
+        {
             return Some(Event::StreamPaused(paused));
         }
 
-        if self.rtp_mode {
-            if let Some(packet) = self.pending_packet.take() {
-                return Some(Event::RtpPacket(packet));
-            }
+        if self.rtp_mode
+            && let Some(packet) = self.pending_packet.take()
+        {
+            return Some(Event::RtpPacket(packet));
         }
 
-        if let Some(req) = self.streams.poll_keyframe_request() {
+        if self.has_tx_events
+            && let Some(req) = self.streams.poll_keyframe_request()
+        {
             return Some(Event::KeyframeRequest(req));
         }
 
-        if let Some(report) = self.streams.poll_sender_feedback() {
-            return Some(Event::SenderFeedback(report));
+        if self.has_rx_events {
+            if let Some(report) = self.streams.poll_sender_feedback() {
+                return Some(Event::SenderFeedback(report));
+            }
+            self.has_rx_events = false;
         }
 
-        if let Some((mid, bitrate)) = self.streams.poll_remb_request() {
-            return Some(Event::EgressBitrateEstimate(BweKind::Remb {
-                estimate: bitrate,
-                mid,
-            }));
+        if self.has_tx_events {
+            if let Some((mid, bitrate)) = self.streams.poll_remb_request() {
+                return Some(Event::EgressBitrateEstimate(BweKind::Remb {
+                    estimate: bitrate,
+                    mid,
+                }));
+            }
+            self.has_tx_events = false;
         }
 
+        if self.has_media_events {
+            if let Some(ev) = self.poll_media_event() {
+                return Some(ev);
+            }
+            self.has_media_events = false;
+        }
+
+        None
+    }
+
+    fn poll_media_event(&mut self) -> Option<Event> {
         for media in &mut self.medias {
             if media.need_open_event {
                 media.need_open_event = false;
-
                 return Some(Event::MediaAdded(MediaAdded {
                     mid: media.mid(),
                     kind: media.kind(),
@@ -1124,7 +1218,6 @@ impl Session {
                 }));
             }
         }
-
         None
     }
 
@@ -1136,7 +1229,7 @@ impl Session {
             let mid = media.mid();
             for (rid, buf) in media.receive_buffers() {
                 let deadline = buf.recovery_candidate().and_then(|(range, received)| {
-                    match self.streams.stream_rx_by_midrid(MidRid(mid, rid)) {
+                    match self.streams.stream_rx_by_midrid_ref(MidRid(mid, rid)) {
                         Some(stream) => stream.recovery_deadline(range, received),
                         None => received.checked_add(Duration::from_millis(300)),
                     }
@@ -1269,8 +1362,11 @@ impl Session {
 
         // Figure out which, if any, queue to poll
         // The cluster_id is captured by the pacer at poll time, before register_send() might clear it
-        let (midrid, cluster_id) = self.pacer.poll_queue()?;
-        let stream = self.streams.stream_tx_by_midrid(midrid)?;
+        let (ssrc, midrid, cluster_id) = self.pacer.poll_queue()?;
+        let stream = match ssrc {
+            Some(ssrc) => self.streams.stream_tx(&ssrc)?,
+            None => self.streams.stream_tx_by_midrid(midrid)?,
+        };
         let Some(media) = self.medias.iter().find(|m| m.mid() == stream.mid()) else {
             trace!("Pacer pointed to mid {} which has no media", midrid.mid());
             return None;
@@ -1391,7 +1487,7 @@ impl Session {
         self.medias.iter().any(|m| m.mid() == mid) || self.app.is_some_and(|app| app.mid == mid)
     }
 
-    fn regular_feedback_at(&self) -> Option<Instant> {
+    fn regular_feedback_at(&mut self) -> Option<Instant> {
         self.streams.regular_feedback_at(self.intervals)
     }
 
@@ -1399,7 +1495,7 @@ impl Session {
         self.streams.paused_at()
     }
 
-    fn nack_at(&self) -> Option<Instant> {
+    fn nack_at(&mut self) -> Option<Instant> {
         // Paused streams stop counting as NACK-enabled once their pending retries finish,
         // so an idle session doesn't wake every NACK_MIN_INTERVAL for as long as it lives.
         if !self.streams.any_nack_enabled() {
@@ -1463,8 +1559,18 @@ impl Session {
         self.medias.len() + usize::from(self.app.is_some())
     }
 
-    pub fn add_media(&mut self, media: Media) {
+    pub fn add_media(&mut self, media: Media) -> &mut Media {
+        if media.need_open_event || media.need_changed_event {
+            self.has_media_events = true;
+        }
+        self.cached_probe_media = None;
         self.medias.push(media);
+        self.medias.last_mut().unwrap()
+    }
+
+    pub fn mark_media_events(&mut self) {
+        self.has_media_events = true;
+        self.cached_probe_media = None;
     }
 
     pub fn medias(&self) -> &[Media] {
@@ -1474,6 +1580,7 @@ impl Session {
     pub fn remove_media(&mut self, mid: Mid) {
         self.medias.retain(|media| media.mid() != mid);
         self.streams.remove_streams_by_mid(mid);
+        self.cached_probe_media = None;
     }
 
     fn configure_pacer(&mut self) {
@@ -1499,7 +1606,7 @@ impl Session {
         self.pacer.set_pacing_rate(result.pacing_rate);
     }
 
-    fn has_active_outgoing_media(&self) -> bool {
+    fn has_active_outgoing_media(&mut self) -> bool {
         // Direct API media has no SDP remote payload list, so Media::disabled()
         // is not an availability check here. Use the same negotiated/configured
         // sending capabilities as probing, including TWCC feedback.
@@ -1553,6 +1660,8 @@ impl Session {
         }
 
         media.set_direction(direction);
+        self.has_media_events = true;
+        self.cached_probe_media = None;
 
         if old_dir.is_sending() && !direction.is_sending() {
             self.streams.reset_buffers_tx(mid);
@@ -1815,6 +1924,403 @@ mod tests {
         assert!(
             un_red(&mut header, &data, expected_primary_pt).is_none(),
             "RED associated with Opus must not reinterpret a PCMU primary block as Opus"
+        );
+    }
+
+    fn rtp_session_with_videos(mids: &[(&str, u32)]) -> Session {
+        let mut cfg = RtcConfig::new().set_rtp_mode(true).enable_bwe(None);
+        cfg.codec_config().clear();
+        cfg.codec_config().enable_vp8(true);
+        let mut session = Session::new(&cfg);
+        for (idx, &(mid_str, ssrc)) in mids.iter().enumerate() {
+            let mid: Mid = mid_str.into();
+            let exts = session.exts.cloned_with_type(false);
+            session.add_media(Media::from_direct_api(
+                mid,
+                idx,
+                crate::media::MediaKind::Video,
+                exts,
+            ));
+            session
+                .streams
+                .declare_stream_tx(ssrc.into(), None, MidRid(mid, None));
+        }
+        session
+    }
+
+    fn key_session(session: &mut Session) {
+        let crypto = crate::crypto::test_default_provider();
+        let profile = SrtpProfile::AEAD_AES_128_GCM;
+        let mat = KeyingMaterial::new(&vec![0; profile.keying_material_len()]);
+        session.set_keying_material(mat, crypto, profile, true);
+    }
+
+    #[test]
+    fn pre_dtls_write_drains_after_keys_arrive() {
+        let mut session = rtp_session_with_videos(&[("v0", 10)]);
+        let pt = session.codec_config.params()[0].pt();
+        let now = Instant::now();
+
+        session
+            .streams
+            .stream_tx(&10.into())
+            .unwrap()
+            .write_rtp(crate::rtp::RtpWrite::new(
+                pt,
+                1.into(),
+                9000,
+                now,
+                [1, 2, 3],
+            ));
+        let mut readiness = Readiness::idle();
+        session.handle_timeout(now, &mut readiness.wake()).unwrap();
+        assert!(session.poll_datagram(now).is_none());
+
+        key_session(&mut session);
+        let later = now + Duration::from_millis(10);
+        session
+            .handle_timeout(later, &mut readiness.wake())
+            .unwrap();
+        let mut datagrams = 0;
+        while session.poll_datagram(later).is_some() {
+            datagrams += 1;
+        }
+        assert!(datagrams >= 1, "queued packet must drain once keys arrive");
+        assert!(
+            session
+                .streams
+                .stream_tx_ref(&10.into())
+                .unwrap()
+                .queue_info()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn idle_stream_is_not_recomputed_on_unrelated_send() {
+        let mut session = rtp_session_with_videos(&[("v0", 10), ("v1", 20)]);
+        key_session(&mut session);
+        let pt = session.codec_config.params()[0].pt();
+        let t0 = Instant::now();
+        let mut readiness = Readiness::idle();
+
+        session.handle_timeout(t0, &mut readiness.wake()).unwrap();
+        while session.poll_datagram(t0).is_some() {}
+        let v0_before = session
+            .streams
+            .stream_tx_ref(&10.into())
+            .unwrap()
+            .queue_info()
+            .unwrap()
+            .created_at();
+        assert_eq!(v0_before, t0);
+
+        let t1 = t0 + Duration::from_millis(20);
+        session
+            .streams
+            .stream_tx(&20.into())
+            .unwrap()
+            .write_rtp(crate::rtp::RtpWrite::new(pt, 1.into(), 9000, t1, [7, 8, 9]));
+        session.handle_timeout(t1, &mut readiness.wake()).unwrap();
+        assert_eq!(
+            session
+                .streams
+                .stream_tx_ref(&20.into())
+                .unwrap()
+                .queue_info()
+                .unwrap()
+                .packet_count(),
+            1
+        );
+        let mut sent = 0;
+        while session.poll_datagram(t1).is_some() {
+            sent += 1;
+        }
+        assert!(sent >= 1);
+
+        let v0_after = session
+            .streams
+            .stream_tx_ref(&10.into())
+            .unwrap()
+            .queue_info()
+            .unwrap()
+            .created_at();
+        let v1_after = session
+            .streams
+            .stream_tx_ref(&20.into())
+            .unwrap()
+            .queue_info()
+            .unwrap()
+            .created_at();
+        assert_eq!(
+            v0_after, t0,
+            "untouched idle stream should not be resnapshotted"
+        );
+        assert_eq!(v1_after, t1, "active stream should refresh its snapshot");
+
+        // Next timeout must refresh the drained stream's queue_info to empty while
+        // still leaving the untouched idle stream alone.
+        let t2 = t1 + Duration::from_millis(20);
+        session.handle_timeout(t2, &mut readiness.wake()).unwrap();
+        let v0_t2 = session
+            .streams
+            .stream_tx_ref(&10.into())
+            .unwrap()
+            .queue_info()
+            .unwrap();
+        let v1_t2 = session
+            .streams
+            .stream_tx_ref(&20.into())
+            .unwrap()
+            .queue_info()
+            .unwrap();
+        assert_eq!(v0_t2.created_at(), t0);
+        assert_eq!(v1_t2.created_at(), t2);
+        assert_eq!(v1_t2.packet_count(), 0);
+        assert_eq!(v1_t2.first_unsent(), None);
+
+        // Once drained and refreshed, subsequent timeouts leave the now-idle stream alone.
+        let t3 = t2 + Duration::from_millis(20);
+        session.handle_timeout(t3, &mut readiness.wake()).unwrap();
+        assert_eq!(
+            session
+                .streams
+                .stream_tx_ref(&20.into())
+                .unwrap()
+                .queue_info()
+                .unwrap()
+                .created_at(),
+            t2
+        );
+    }
+
+    #[test]
+    fn poll_event_flags_rearm_on_pli_and_direction_change() {
+        let now = Instant::now();
+        let mut session = keyed_session();
+        let mid: Mid = "v0".into();
+        let exts = session.exts.cloned_with_type(false);
+        session.add_media(Media::from_direct_api(
+            mid,
+            0,
+            crate::media::MediaKind::Video,
+            exts,
+        ));
+        session
+            .streams
+            .declare_stream_tx(10.into(), None, MidRid(mid, None));
+
+        // Drain initial MediaAdded event so all event flags clear to false.
+        assert!(matches!(
+            session.poll_event(),
+            Some(Event::MediaAdded(added)) if added.mid == mid
+        ));
+        assert!(session.poll_event().is_none());
+        assert!(!session.has_media_events);
+        assert!(!session.has_tx_events);
+        assert!(!session.has_rx_events);
+
+        // Changing direction must rearm media events and emit MediaChanged.
+        assert!(session.set_direction(mid, Direction::RecvOnly));
+        assert!(matches!(
+            session.poll_event(),
+            Some(Event::MediaChanged(c)) if c.mid == mid && c.direction == Direction::RecvOnly
+        ));
+        assert!(session.poll_event().is_none());
+        assert!(!session.has_media_events);
+
+        // Incoming PLI must rearm TX events and emit KeyframeRequest.
+        let pli = Pli {
+            sender_ssrc: 1.into(),
+            ssrc: 10.into(),
+        };
+        let mut buf = vec![0x80, 201, 0, 1, 0, 0, 0, 1];
+        let mut pkt = [0u8; 64];
+        let len = pli.write_to(&mut pkt);
+        buf.extend_from_slice(&pkt[..len]);
+        let protected = session
+            .srtp_tx
+            .as_mut()
+            .unwrap()
+            .protect_rtcp(&buf, Vec::new());
+        let mut readiness = Readiness::idle();
+        session.handle_rtcp_receive(now, &protected, &mut readiness.wake());
+
+        assert!(matches!(
+            session.poll_event(),
+            Some(Event::KeyframeRequest(req)) if req.mid == mid && req.kind == KeyframeRequestKind::Pli
+        ));
+        assert!(session.poll_event().is_none());
+        assert!(!session.has_tx_events);
+    }
+
+    #[test]
+    fn sr_req_invalidates_cached_sr_deadline() {
+        let mut session = rtp_session_with_videos(&[("v0", 10)]);
+        key_session(&mut session);
+
+        let now = Instant::now();
+        let mut readiness = Readiness::idle();
+        session.handle_timeout(now, &mut readiness.wake()).unwrap();
+        session.handle_timeout(now, &mut readiness.wake()).unwrap();
+        while session.poll_datagram(now).is_some() {}
+        let (cached_at, _) = session.poll_timeout();
+        assert!(cached_at.is_some_and(|t| t > now));
+
+        let sr_req = SrReq {
+            sender_ssrc: 1.into(),
+            ssrc: 10.into(),
+        };
+        let mut buf = vec![0x80, 201, 0, 1, 0, 0, 0, 1];
+        let mut pkt = [0u8; 64];
+        let len = sr_req.write_to(&mut pkt);
+        buf.extend_from_slice(&pkt[..len]);
+        let protected = session
+            .srtp_tx
+            .as_mut()
+            .unwrap()
+            .protect_rtcp(&buf, Vec::new());
+        let later = now + Duration::from_millis(50);
+        session.handle_rtcp_receive(later, &protected, &mut readiness.wake());
+
+        let (due_at, reason) = session.poll_timeout();
+        assert_eq!(reason, Reason::Feedback);
+        assert!(due_at.is_some_and(|t| t <= later));
+    }
+
+    #[test]
+    fn expect_stream_rx_arms_keyframe_request_scheduling() {
+        let mut session = rtp_session_with_videos(&[("v0", 10)]);
+        key_session(&mut session);
+        let now = Instant::now();
+        let mut readiness = Readiness::idle();
+
+        // Prime and drain initial timers so has_rx_requests is false.
+        session.handle_timeout(now, &mut readiness.wake()).unwrap();
+        while session.poll_datagram(now).is_some() {}
+
+        session
+            .streams
+            .expect_stream_rx(99.into(), None, MidRid("v0".into(), None), false)
+            .request_keyframe(KeyframeRequestKind::Pli);
+
+        let (due_at, reason) = session.poll_timeout();
+        assert_eq!(reason, Reason::Feedback);
+        assert!(due_at.is_some_and(|t| t <= now));
+
+        let later = now + Duration::from_millis(10);
+        session
+            .handle_timeout(later, &mut readiness.wake())
+            .unwrap();
+        assert!(
+            session
+                .feedback_tx
+                .iter()
+                .any(|r| matches!(r, Rtcp::Pli(p) if p.ssrc == 99.into())),
+            "keyframe request queued via expect_stream_rx must emit PLI"
+        );
+    }
+
+    #[test]
+    fn rtp_receive_preserves_rx_caches_and_update_receive_recovery_is_readonly() {
+        let mut cfg = RtcConfig::new().set_rtp_mode(false).enable_bwe(None);
+        cfg.codec_config().clear();
+        cfg.codec_config().enable_vp8(true);
+        let mut session = Session::new(&cfg);
+        key_session(&mut session);
+
+        let mid: Mid = "v0".into();
+        let exts = session.exts.cloned_with_type(false);
+        session.add_media(Media::from_direct_api(
+            mid,
+            0,
+            crate::media::MediaKind::Video,
+            exts,
+        ));
+        session
+            .streams
+            .expect_stream_rx(77.into(), None, MidRid(mid, None), false);
+        let pt = session.codec_config.params()[0].pt();
+
+        let t0 = Instant::now();
+        let mut readiness = Readiness::idle();
+        session.handle_timeout(t0, &mut readiness.wake()).unwrap();
+        while session.poll_datagram(t0).is_some() {}
+        let _ = session.poll_timeout();
+        assert_eq!(session.streams.rx_cache_state(), (true, true, false));
+
+        // Send a protected RTP packet with a seq gap (seq 1 then seq 3) so both
+        // steady-state RTP reception and a frame-mode recovery candidate are exercised.
+        let make_pkt = |session: &mut Session, seq: u16, ts: u32| {
+            let header = RtpHeader {
+                payload_type: pt,
+                sequence_number: seq,
+                timestamp: ts,
+                ssrc: 77.into(),
+                marker: true,
+                ..Default::default()
+            };
+            let mut buf = vec![0u8; 32];
+            let n = header.write_to(&mut buf, &session.exts);
+            buf.truncate(n);
+            // Minimal valid VP8 keyframe/interframe payload descriptor + 1 byte.
+            buf.extend_from_slice(&[0x10, 0x00, 0x01, 0x02]);
+            session
+                .srtp_tx
+                .as_mut()
+                .unwrap()
+                .protect_rtp(&buf, &header, seq as u64, Vec::new())
+        };
+
+        // First packet unpauses the new receive stream: RR cache stays clean
+        // and has_rx_requests stays false, while any_nack_enabled invalidates on unpause
+        // and paused_at reflects the exact new deadline.
+        let pkt1 = make_pkt(&mut session, 1, 9000);
+        let t1 = t0 + Duration::from_millis(20);
+        session.handle_rtp_receive(t1, &pkt1, &mut readiness.wake());
+        assert_eq!(
+            session.streams.rx_cache_state(),
+            (true, false, false),
+            "unpausing RTP receive must only invalidate any_nack_enabled"
+        );
+        assert_eq!(
+            session.streams.paused_at(),
+            Some(t1 + Duration::from_millis(1500))
+        );
+        let _ = session.poll_timeout();
+        assert_eq!(session.streams.rx_cache_state(), (true, true, false));
+        // Drain frame 1 so frame 3 leaves a missing-seq gap (seq 2) at the head.
+        assert!(session.poll_event_fallible(t1).unwrap().is_some());
+
+        // Steady-state RTP receive (with a seq gap to create a recovery candidate)
+        // must keep all receive caches clean, advance paused_at exactly, and never
+        // arm has_rx_requests.
+        let pkt3 = make_pkt(&mut session, 3, 12000);
+        let t2 = t1 + Duration::from_millis(20);
+        session.handle_rtp_receive(t2, &pkt3, &mut readiness.wake());
+        assert_eq!(
+            session.streams.rx_cache_state(),
+            (true, true, false),
+            "steady-state RTP receive must keep RR/NACK caches clean and not arm has_rx_requests"
+        );
+        assert_eq!(
+            session.streams.paused_at(),
+            Some(t2 + Duration::from_millis(1500))
+        );
+
+        // Frame-mode recovery query must actually observe a recovery candidate,
+        // stay read-only, and preserve all RX caches.
+        assert!(
+            session.medias[0]
+                .receive_buffers()
+                .any(|(_, buf)| buf.recovery_candidate().is_some()),
+            "expected a frame-mode recovery candidate after seq gap"
+        );
+        session.update_receive_recovery();
+        assert_eq!(
+            session.streams.rx_cache_state(),
+            (true, true, false),
+            "update_receive_recovery must not invalidate RX caches or arm has_rx_requests"
         );
     }
 }
