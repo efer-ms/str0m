@@ -1,6 +1,6 @@
 //! DTLS implementation using OpenSSL via dimpl.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use str0m_proto::crypto::dtls::DtlsImplError;
@@ -32,27 +32,14 @@ impl DtlsProvider for OsslDtlsProvider {
         dtls_version: DtlsVersion,
         mtu: Option<usize>,
     ) -> Result<Box<dyn DtlsInstance>, CryptoError> {
+        static CONFIG: SharedConfig = SharedConfig::new();
+
         let dimpl_cert = dimpl::DtlsCertificate {
             certificate: cert.certificate.clone(),
             private_key: cert.private_key.clone(),
         };
 
-        // ICE verifies return routability before DTLS, making server cookies redundant.
-        let mut builder = dimpl::Config::builder().use_server_cookie(false);
-        if let Some(mtu) = mtu {
-            builder = builder.mtu(mtu);
-        }
-        if self.is_test() {
-            // We need the DTLS impl to be deterministic for the BWE tests.
-            builder = builder.dangerously_set_rng_seed(42);
-        }
-
-        let config = builder
-            .with_crypto_provider(crate::dimpl_provider::default_provider())
-            .build()
-            .map_err(|e| CryptoError::Other(format!("dimpl config creation failed: {e}")))?;
-
-        let config = Arc::new(config);
+        let config = CONFIG.get(mtu, || build_config(mtu, self.is_test()))?;
         let dtls = match dtls_version {
             DtlsVersion::Dtls12 => dimpl::Dtls::new_12(config, dimpl_cert, now),
             DtlsVersion::Dtls13 => dimpl::Dtls::new_13(config, dimpl_cert, now),
@@ -66,6 +53,64 @@ impl DtlsProvider for OsslDtlsProvider {
 
         Ok(Box::new(DimplDtlsInstance { dtls }))
     }
+}
+
+/// The dimpl config of the most recently used MTU, shared by the instances using it.
+///
+/// Building a config makes dimpl validate the crypto provider, which runs known-answer
+/// tests and a key exchange for every supported group. That takes milliseconds, so
+/// building one for each instance would dominate the cost of creating it.
+///
+/// Endpoints normally use one MTU, so only the latest config is kept.
+struct SharedConfig {
+    latest: Mutex<Option<(Option<usize>, Arc<dimpl::Config>)>>,
+}
+
+impl SharedConfig {
+    const fn new() -> Self {
+        SharedConfig {
+            latest: Mutex::new(None),
+        }
+    }
+
+    /// Return the config for `mtu`, calling `build` unless it is the latest one.
+    ///
+    /// Concurrent callers wait for `build` instead of repeating it. Errors are not kept.
+    fn get(
+        &self,
+        mtu: Option<usize>,
+        build: impl FnOnce() -> Result<dimpl::Config, CryptoError>,
+    ) -> Result<Arc<dimpl::Config>, CryptoError> {
+        // The value is only ever replaced whole, so a panic in `build` leaves it valid.
+        let mut latest = self.latest.lock().unwrap_or_else(PoisonError::into_inner);
+
+        if let Some((latest_mtu, config)) = latest.as_ref() {
+            if *latest_mtu == mtu {
+                return Ok(config.clone());
+            }
+        }
+
+        let config = Arc::new(build()?);
+        *latest = Some((mtu, config.clone()));
+        Ok(config)
+    }
+}
+
+fn build_config(mtu: Option<usize>, is_test: bool) -> Result<dimpl::Config, CryptoError> {
+    // ICE verifies return routability before DTLS, making server cookies redundant.
+    let mut builder = dimpl::Config::builder().use_server_cookie(false);
+    if let Some(mtu) = mtu {
+        builder = builder.mtu(mtu);
+    }
+    if is_test {
+        // We need the DTLS impl to be deterministic for the BWE tests.
+        builder = builder.dangerously_set_rng_seed(42);
+    }
+
+    builder
+        .with_crypto_provider(crate::dimpl_provider::default_provider())
+        .build()
+        .map_err(|e| CryptoError::Other(format!("dimpl config creation failed: {e}")))
 }
 
 // ============================================================================
@@ -123,5 +168,45 @@ impl DtlsInstance for DimplDtlsInstance {
 
     fn close(&mut self) -> Result<(), DtlsImplError> {
         self.dtls.close()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_is_built_once_per_mtu_change() {
+        let shared = SharedConfig::new();
+        let mut builds = 0;
+        let mut get = |mtu| {
+            shared
+                .get(mtu, || {
+                    builds += 1;
+                    build_config(mtu, false)
+                })
+                .unwrap()
+        };
+
+        let first = get(Some(1150));
+        let second = get(Some(1150));
+        let other = get(Some(1200));
+
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!((first.mtu(), other.mtu()), (1150, 1200));
+        assert_eq!(builds, 2);
+    }
+
+    #[test]
+    fn failed_build_is_retried() {
+        let shared = SharedConfig::new();
+        let too_small = Some(1);
+
+        assert!(
+            shared
+                .get(too_small, || build_config(too_small, false))
+                .is_err()
+        );
+        assert!(shared.get(too_small, || build_config(None, false)).is_ok());
     }
 }
