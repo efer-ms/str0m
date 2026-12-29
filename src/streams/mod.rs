@@ -528,6 +528,11 @@ impl Streams {
         self.streams_rx.contains_key(&ssrc)
     }
 
+    /// Whether `ssrc` is the main or RTX SSRC of a receive stream.
+    pub(crate) fn has_stream_rx_or_rtx(&self, ssrc: Ssrc) -> bool {
+        self.stream_rx_by_ssrc_or_rtx(ssrc).is_some()
+    }
+
     pub(crate) fn has_stream_tx(&self, ssrc: Ssrc) -> bool {
         self.streams_tx.contains_key(&ssrc)
     }

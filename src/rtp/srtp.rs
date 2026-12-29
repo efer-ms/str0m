@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::fmt;
 use std::panic::{RefUnwindSafe, UnwindSafe};
 
@@ -9,7 +8,7 @@ use crate::crypto::{AeadAes128GcmCipher, AeadAes256GcmCipher};
 use crate::crypto::{CryptoProvider, Sha1HmacProvider, SrtpProvider};
 use crate::io::DATAGRAM_MAX_PACKET_SIZE;
 
-use super::SeqNoWindow;
+use super::SeqNoHistory;
 use super::header::RtpHeader;
 
 // Common among various profiles(defined in RFC3711 Section 4.3)
@@ -47,9 +46,6 @@ const RX_SCRATCH_CAPACITY: usize = DATAGRAM_MAX_PACKET_SIZE + CTR_BUFFER_PADDING
 
 /// Start repeated warnings here, then double the failure count between reports.
 const DECRYPT_WARN_INITIAL_COUNT: u64 = 4_096;
-
-/// Upper bound on the number of SSRCs with an SRTCP replay window.
-const MAX_SRTCP_REPLAY_SSRCS: usize = 1024;
 
 impl SrtpContext {
     /// Create an SRTP context for the relevant profile using the provided keying material.
@@ -260,65 +256,23 @@ impl DecryptWarnings {
 }
 
 /// Replay windows for incoming SRTCP, one per sending SSRC (RFC 3711 §3.3.2).
-///
-/// Senders keep a separate SRTCP index per SSRC, so the windows are keyed by the
-/// SSRC of the first packet in the compound packet. At most [`MAX_SRTCP_REPLAY_SSRCS`]
-/// windows are kept; when a new SSRC arrives at the limit, the window that least
-/// recently accepted a packet is dropped.
 #[derive(Debug, Default)]
 struct SrtcpReplay {
-    windows: HashMap<u32, SrtcpReplayWindow>,
-    /// Counts accepted packets to order windows by recent use.
-    accepted: u64,
-}
-
-#[derive(Debug)]
-struct SrtcpReplayWindow {
-    window: SeqNoWindow,
-    last_accepted: u64,
+    history: SeqNoHistory,
 }
 
 impl SrtcpReplay {
     /// Returns whether `srtcp_index` from `ssrc` is neither a replay nor too old.
     fn accepts(&self, ssrc: u32, srtcp_index: u32) -> bool {
-        let index = u64::from(srtcp_index).into();
-        self.windows
-            .get(&ssrc)
-            .is_none_or(|w| w.window.accepts(index))
+        self.history
+            .accepts(ssrc.into(), u64::from(srtcp_index).into())
     }
 
     /// Records an authenticated packet.
     fn update(&mut self, ssrc: u32, srtcp_index: u32) {
-        let index = u64::from(srtcp_index).into();
-        self.accepted += 1;
-
-        if let Some(w) = self.windows.get_mut(&ssrc) {
-            w.window.update(index);
-            w.last_accepted = self.accepted;
-            return;
-        }
-
-        if self.windows.len() >= MAX_SRTCP_REPLAY_SSRCS {
-            self.evict_least_recently_accepted();
-        }
-
-        let window = SrtcpReplayWindow {
-            window: SeqNoWindow::new(index),
-            last_accepted: self.accepted,
-        };
-        self.windows.insert(ssrc, window);
-    }
-
-    fn evict_least_recently_accepted(&mut self) {
-        let oldest = self
-            .windows
-            .iter()
-            .min_by_key(|(_, w)| w.last_accepted)
-            .map(|(ssrc, _)| *ssrc);
-
-        if let Some(ssrc) = oldest {
-            self.windows.remove(&ssrc);
-        }
+        self.history
+            .update(ssrc.into(), u64::from(srtcp_index).into());
+        self.history.trim(|_| false);
     }
 }
 
@@ -1480,7 +1434,7 @@ mod test {
 
         for ssrc in 2..10_000 {
             assert!(rx.unprotect_rtcp(&srtcp_at(&mut tx, ssrc, 0)).is_some());
-            assert!(rx.srtcp_replay.windows.len() <= MAX_SRTCP_REPLAY_SSRCS);
+            assert!(rx.srtcp_replay.history.len() <= super::super::MAX_SEQ_NO_HISTORY);
 
             // SSRC 1 keeps sending, so its window is never the least recently used.
             if ssrc % 100 == 0 {
@@ -1489,7 +1443,10 @@ mod test {
             }
         }
 
-        assert_eq!(rx.srtcp_replay.windows.len(), MAX_SRTCP_REPLAY_SSRCS);
+        assert_eq!(
+            rx.srtcp_replay.history.len(),
+            super::super::MAX_SEQ_NO_HISTORY
+        );
         assert!(rx.unprotect_rtcp(&first).is_none());
         assert!(rx.unprotect_rtcp(&srtcp_at(&mut tx, 1, 50)).is_none());
     }

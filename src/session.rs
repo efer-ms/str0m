@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -31,7 +31,7 @@ use crate::rtp_::Pli;
 use crate::rtp_::Pt;
 use crate::rtp_::SRTCP_OVERHEAD;
 use crate::rtp_::SeqNo;
-use crate::rtp_::SeqNoWindow;
+use crate::rtp_::SeqNoHistory;
 use crate::rtp_::SrReq;
 use crate::rtp_::{Bitrate, ExtensionMap, Goodbye, Mid, ReportList, Rtcp, RtcpFb};
 use crate::rtp_::{Dlrr, DlrrItem, ExtendedReport, ReportBlock};
@@ -103,7 +103,7 @@ pub(crate) struct Session {
     /// registered for TWCC. libwebrtc drops transport feedback that names none of its own SSRCs.
     twcc_media_ssrc: Option<Ssrc>,
     twcc_tx_register: TwccSendRegister,
-    max_rx_seq_lookup: HashMap<Ssrc, SeqNoWindow>,
+    max_rx_seq_lookup: SeqNoHistory,
 
     bwe: Option<Bwe>,
     bwe_last_event: Option<(Bitrate, bool)>,
@@ -222,7 +222,7 @@ impl Session {
             twcc_rx_register: TwccRecvRegister::new(100),
             twcc_media_ssrc: None,
             twcc_tx_register: TwccSendRegister::new(1000),
-            max_rx_seq_lookup: HashMap::new(),
+            max_rx_seq_lookup: SeqNoHistory::default(),
             bwe,
             bwe_last_event: None,
             bwe_smoothing: config.bwe_smoothing,
@@ -524,6 +524,11 @@ impl Session {
         };
 
         self.handle_rtp(now, header, message);
+
+        // A receive stream is borrowed while handle_rtp records receipts, so the history
+        // is trimmed here, where it can see which SSRCs the streams still use.
+        self.max_rx_seq_lookup
+            .trim(|ssrc| self.streams.has_stream_rx_or_rtx(ssrc));
     }
 
     pub fn handle_rtcp_receive(&mut self, now: Instant, message: &[u8], wake: &mut Wake) {
@@ -767,7 +772,7 @@ impl Session {
 
         // Store largest seen seq_no for the SSRC. This is used in case we get SSRC changes
         // like A -> B -> A. When we go back to A, we must keep the ROC.
-        update_max_seq(&mut self.max_rx_seq_lookup, header.ssrc, seq_no);
+        self.max_rx_seq_lookup.update(header.ssrc, seq_no);
 
         let Some(stream) = stream else {
             return;
@@ -809,7 +814,7 @@ impl Session {
             seq_no = stream.extend_seq(&header, false, max_seq_lookup);
 
             // header.ssrc is changed by un_rtx() above to be main SSRC.
-            update_max_seq(&mut self.max_rx_seq_lookup, header.ssrc, seq_no);
+            self.max_rx_seq_lookup.update(header.ssrc, seq_no);
 
             // Update primary recovery state, but RTX arrival must not update primary jitter.
             let receipt = stream.update_register(now, &header, clock_rate, false, seq_no, true);
@@ -1654,14 +1659,8 @@ fn un_red<'a>(header: &mut RtpHeader, data: &'a [u8], pt: Pt) -> Option<UnRed<'a
     })
 }
 
-fn make_max_seq_lookup(map: &HashMap<Ssrc, SeqNoWindow>) -> impl Fn(Ssrc) -> Option<SeqNo> + '_ {
+fn make_max_seq_lookup(map: &SeqNoHistory) -> impl Fn(Ssrc) -> Option<SeqNo> + '_ {
     |ssrc| map.get(&ssrc).map(|s| s.max_seq())
-}
-
-fn update_max_seq(map: &mut HashMap<Ssrc, SeqNoWindow>, ssrc: Ssrc, seq_no: SeqNo) {
-    map.entry(ssrc)
-        .and_modify(|window| window.update(seq_no))
-        .or_insert_with(|| SeqNoWindow::new(seq_no));
 }
 
 #[cfg(test)]

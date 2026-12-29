@@ -238,6 +238,91 @@ fn main_discovery_preserves_rtx_rollover_and_replay_protection() {
     assert_eq!(received, [(39, true), (40, true), (41, true), (42, true)]);
 }
 
+#[test]
+fn padding_on_new_ssrcs_keeps_receive_history_bounded() {
+    let (mut receiver, mut srtp, mid) = receiver(true, SrtpProfile::AEAD_AES_128_GCM);
+    let mut expected = Vec::new();
+    let mut main_seq = 65_300;
+    let mut twcc = 0;
+
+    // Record an inactive SSRC via padding at seq 10 before the churn.
+    let evicted_ssrc: Ssrc = 999_999_u32.into();
+    let mut first_padding = header(mid, true, 10, twcc);
+    first_padding.ssrc = evicted_ssrc;
+    let packet = protect(&receiver, &mut srtp, first_padding, 10, &[0, 0, 0, 4]);
+    inject(&mut receiver, &packet);
+    twcc = twcc.wrapping_add(1);
+    drain(&mut receiver);
+
+    for i in 0..10_000_u32 {
+        // Authenticated padding, each packet from a new SSRC.
+        let mut padding = header(mid, true, i as u16, twcc);
+        padding.ssrc = (1_000_000 + i).into();
+        let packet = protect(&receiver, &mut srtp, padding, i.into(), &[0, 0, 0, 4]);
+        inject(&mut receiver, &packet);
+        twcc = twcc.wrapping_add(1);
+
+        // Media crosses a sequence number rollover, then pauses while the churn goes on.
+        if i % 10 == 0 && i < 5_000 {
+            let payload = [0x10, i as u8, (i >> 8) as u8];
+            let main = header(mid, false, main_seq as u16, twcc);
+            let packet = protect(&receiver, &mut srtp, main, main_seq, &payload);
+            inject(&mut receiver, &packet);
+            expected.push((main_seq, payload));
+            main_seq += 1;
+            twcc = twcc.wrapping_add(1);
+        }
+
+        drain(&mut receiver);
+    }
+
+    assert!(main_seq > 65_536, "media must cross a rollover");
+
+    // Restarting reception restores the main stream from this history, so its
+    // rollover counter must have survived the churn.
+    {
+        let mut change = receiver.sdp_api();
+        change.set_direction(mid, Direction::Inactive);
+        change.set_direction(mid, Direction::RecvOnly);
+    }
+    let payload = [0x10, 0xff, 0xff];
+    let main = header(mid, false, main_seq as u16, twcc);
+    let packet = protect(&receiver, &mut srtp, main, main_seq, &payload);
+    inject(&mut receiver, &packet);
+    drain(&mut receiver);
+    expected.push((main_seq, payload));
+    twcc = twcc.wrapping_add(1);
+
+    let expected: Vec<_> = expected
+        .iter()
+        .map(|(seq, payload)| (*seq, &payload[..]))
+        .collect();
+    assert_media_packets(&receiver, &expected);
+
+    // The inactive SSRC was evicted during the churn, so seq 10 is accepted as new.
+    let before = receiver.events.len();
+    let evicted_payload = [0x20, 0x01, 0x02];
+    let mut evicted_media = header(mid, false, 10, twcc);
+    evicted_media.ssrc = evicted_ssrc;
+    let packet = protect(&receiver, &mut srtp, evicted_media, 10, &evicted_payload);
+    inject(&mut receiver, &packet);
+    drain(&mut receiver);
+
+    let accepted = receiver.events[before..].iter().any(|(_, event)| {
+        matches!(
+            event,
+            Event::RtpPacket(p)
+                if p.header.ssrc == evicted_ssrc
+                    && *p.seq_no == 10
+                    && *p.payload == evicted_payload
+        )
+    });
+    assert!(
+        accepted,
+        "evicted SSRC packet at seq 10 should be accepted as new"
+    );
+}
+
 fn receiver(rtp_mode: bool, profile: SrtpProfile) -> (TestRtc, TestSrtp, Mid) {
     init_log();
     init_crypto_default();
