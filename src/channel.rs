@@ -59,13 +59,13 @@ impl<'a> Channel<'a> {
     #[must_use = "Whether the buffer was accepted by the write()"]
     pub fn write(&mut self, binary: bool, buf: &[u8]) -> Result<bool, RtcError> {
         // If it's not available, don't accept.
-        let available = self.rtc.sctp.available();
+        let available = self.rtc.sctp().available();
         if buf.len() > available {
             return Ok(false);
         }
 
         // Try write.
-        let written = self.rtc.sctp.write(self.sctp_stream_id, binary, buf)?;
+        let written = self.rtc.sctp().write(self.sctp_stream_id, binary, buf)?;
 
         // Invariant: if available calculation is correct, we should have accepted.
         assert_eq!(
@@ -84,7 +84,7 @@ impl<'a> Channel<'a> {
     ///
     /// [buff]: https://developer.mozilla.org/en-US/docs/Web/API/RTCDataChannel/bufferedAmount
     pub fn buffered_amount(&mut self) -> usize {
-        self.rtc.sctp.buffered_amount(self.sctp_stream_id)
+        self.rtc.sctp().buffered_amount(self.sctp_stream_id)
     }
 
     /// Set the threshold to emit an
@@ -96,7 +96,7 @@ impl<'a> Channel<'a> {
     /// [buff]: https://developer.mozilla.org/en-US/docs/Web/API/RTCDataChannel/bufferedAmountLowThreshold
     pub fn set_buffered_amount_low_threshold(&mut self, threshold: usize) {
         self.rtc
-            .sctp
+            .sctp()
             .set_buffered_amount_low_threshold(self.sctp_stream_id, threshold);
     }
 

@@ -31,6 +31,11 @@ impl Rtc {
         self.ice.local_credentials().clone()
     }
 
+    /// UNSTABLE: not public API! Timeouts that skipped the full pass of every stream.
+    pub fn _gated_timeouts(&self) -> u64 {
+        self.session.gated_timeouts
+    }
+
     /// Install known keys to exercise individual SRTP profiles in integration tests.
     pub fn _set_srtp_keys(&mut self, mat: KeyingMaterial, profile: SrtpProfile, active: bool) {
         self.session

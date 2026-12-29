@@ -19,7 +19,7 @@ use crate::media::Media;
 use crate::media::{KeyframeRequestKind, MID_PROBE};
 use crate::media::{MediaAdded, MediaChanged};
 use crate::pacer::PacerControl;
-use crate::pacer::{Pacer, PacerImpl};
+use crate::pacer::{Pacer, PacerImpl, PaddingRequest};
 use crate::packet::{RedBlock, RedDecoder, red_same_pt_blocks};
 use crate::poll::Wake;
 use crate::rtp::{Extension, RawPacket};
@@ -157,6 +157,31 @@ pub(crate) struct Session {
 
     #[cfg(feature = "_internal_test_exports")]
     pending_probe: Option<crate::bwe_::ProbeClusterConfig>,
+
+    /// In RTP mode, the deadlines of the last full `handle_timeout` pass, while they hold.
+    timeout_gate: Option<TimeoutGate>,
+
+    /// Whether the pacer's last full update included the probe source's queue.
+    pacer_has_probe: bool,
+
+    #[cfg(feature = "_internal_test_exports")]
+    pub(crate) gated_timeouts: u64,
+}
+
+/// The deadlines that only a full [`Session::handle_timeout`] pass, network input or an API
+/// change move, saved after a full pass in RTP mode.
+///
+/// Until `full_at`, a timeout has no reports, NACKs, TWCC feedback, pause checks or lookup
+/// cleanup to do. It stamps the packets written since the last timeout, drives BWE and updates
+/// the pacer with the send streams that changed, which costs the same for one stream as for a
+/// hundred. `poll_timeout` reuses the saved deadlines instead of visiting every stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TimeoutGate {
+    /// Feedback, request, NACK and TWCC deadlines, chained in `poll_timeout`'s order.
+    before_pacer: (Option<Instant>, Reason),
+    paused_at: Option<Instant>,
+    /// The earliest of all the above and the receive lookup cleanup.
+    full_at: Instant,
 }
 
 /// Last RRTR (Receiver Reference Time Report, RFC 3611 §4.4) received from a remote SSRC.
@@ -250,6 +275,42 @@ impl Session {
             mtu: config.mtu.clone(),
             #[cfg(feature = "_internal_test_exports")]
             pending_probe: None,
+            timeout_gate: None,
+            pacer_has_probe: false,
+            #[cfg(feature = "_internal_test_exports")]
+            gated_timeouts: 0,
+        }
+    }
+
+    /// Whether a timeout would add a DLRR for pending RRTRs to a queued sender report.
+    fn dlrr_due(&self) -> bool {
+        !self.pending_rrtrs.is_empty()
+            && self
+                .feedback_tx
+                .iter()
+                .any(|r| matches!(r, Rtcp::SenderReport(_)))
+    }
+
+    /// Makes the next timeout a full pass, because something may have moved a deadline.
+    pub(crate) fn invalidate_timeout_gate(&mut self) {
+        self.timeout_gate = None;
+    }
+
+    fn compute_timeout_gate(&self) -> TimeoutGate {
+        let before_pacer = (self.regular_feedback_at(), Reason::Feedback)
+            .soonest((self.streams.pending_request(), Reason::Feedback))
+            .soonest((self.nack_at(), Reason::Nack))
+            .soonest((self.twcc_at(), Reason::Twcc));
+        let paused_at = self.paused_at();
+        let full_at = [before_pacer.0, paused_at, Some(self.streams.rx_lookup_at())]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or_else(not_happening);
+        TimeoutGate {
+            before_pacer,
+            paused_at,
+            full_at,
         }
     }
 
@@ -292,6 +353,7 @@ impl Session {
 
         self.srtp_rx = Some(SrtpContext::new(crypto, srtp_profile, &mat, !left));
         self.srtp_tx = Some(SrtpContext::new(crypto, srtp_profile, &mat, left));
+        self.invalidate_timeout_gate();
     }
 
     pub fn handle_timeout(&mut self, now: Instant, wake: &mut Wake) -> Result<(), RtcError> {
@@ -299,6 +361,29 @@ impl Session {
             // Closing only drains previously queued BYEs; this timeout changes nothing.
             wake.no_events();
             wake.no_timeout();
+            return Ok(());
+        }
+
+        // Nothing but written packets, BWE and the pacer is due before the gate's deadline.
+        // Pending RRTRs only go out (as a DLRR) while a sender report is queued; a new report
+        // needs a full pass, so only an unsent one already queued keeps timeouts full.
+        if self
+            .timeout_gate
+            .is_some_and(|gate| now < gate.full_at && !self.dlrr_due())
+        {
+            #[cfg(feature = "_internal_test_exports")]
+            {
+                self.gated_timeouts += 1;
+            }
+            debug_assert_eq!(
+                self.timeout_gate,
+                Some(self.compute_timeout_gate()),
+                "a deadline moved without invalidating the timeout gate"
+            );
+            self.streams
+                .handle_timeout_dirty_tx(now, &self.medias, &self.codec_config);
+            let probe_media = self.handle_timeout_bwe(now);
+            self.update_queue_state_dirty(now, probe_media);
             return Ok(());
         }
 
@@ -325,12 +410,7 @@ impl Session {
         // We piggyback on the SR cadence so the DLRR doesn't generate extra standalone
         // RTCP traffic that could perturb bandwidth estimation.
         // Consume at most 50 entries per report; the rest remain for subsequent SRs.
-        if !self.pending_rrtrs.is_empty()
-            && self
-                .feedback_tx
-                .iter()
-                .any(|r| matches!(r, Rtcp::SenderReport(_)))
-        {
+        if self.dlrr_due() {
             let n = self.pending_rrtrs.len().min(MAX_DLRR_PER_REPORT);
             let items: Vec<DlrrItem> = self
                 .pending_rrtrs
@@ -364,6 +444,10 @@ impl Session {
             if now >= twcc_at {
                 self.create_twcc_feedback(sender_ssrc, now);
             }
+        }
+
+        if self.rtp_mode {
+            self.timeout_gate = Some(self.compute_timeout_gate());
         }
 
         Ok(())
@@ -419,13 +503,56 @@ impl Session {
                     .is_some_and(|media| Self::probe_pt(media, codecs, Some(pt)).is_some())
         });
 
-        let Some(padding_request) = self.pacer.handle_timeout(now, iter) else {
+        let padding_request = self.pacer.handle_timeout(now, iter);
+        self.pacer_has_probe = self.streams.probe_media().is_some();
+        self.streams.clear_tx_dirty();
+        self.generate_padding(padding_request);
+    }
+
+    /// [`Self::update_queue_state`] for a timeout where only the listed send streams changed.
+    fn update_queue_state_dirty(&mut self, now: Instant, probe_media: Option<(Mid, Pt)>) {
+        if self.srtp_tx.is_none() {
+            return;
+        }
+
+        // A probe cluster changes which queues can carry padding, so it updates every queue,
+        // and so does the update that ends one.
+        let probing = probe_media.is_some() && self.pacer.active_cluster().is_some();
+        if probing || self.pacer_has_probe || self.streams.probe_media().is_some() {
+            self.update_queue_state(now, probe_media);
+            return;
+        }
+
+        let iter = self.streams.dirty_queue_states(now);
+        let padding_request = self.pacer.handle_timeout_partial(now, iter);
+
+        #[cfg(debug_assertions)]
+        {
+            let fresh = self.streams.queue_states_peek(now);
+            let cached = self.pacer.queue_states();
+            debug_assert!(
+                fresh.len() == cached.len()
+                    && fresh
+                        .iter()
+                        .zip(cached)
+                        .all(|(a, b)| crate::pacer::same_queue_state(a, b, now)),
+                "partial pacer update differs from a full one:\n{fresh:?}\n{cached:?}"
+            );
+        }
+
+        self.streams.clear_tx_dirty();
+        self.generate_padding(padding_request);
+    }
+
+    fn generate_padding(&mut self, padding_request: Option<PaddingRequest>) {
+        let Some(padding_request) = padding_request else {
             return;
         };
 
+        // Listed, so that the pacer sees the padding at its next update.
         let stream = self
             .streams
-            .stream_tx_by_midrid(padding_request.midrid)
+            .stream_tx_by_midrid_dirty(padding_request.midrid)
             .expect("pacer to use an existing stream");
 
         stream.generate_padding(padding_request.padding);
@@ -515,6 +642,7 @@ impl Session {
     }
 
     pub fn handle_rtp_receive(&mut self, now: Instant, message: &[u8], wake: &mut Wake) {
+        self.invalidate_timeout_gate();
         let Some(header) = RtpHeader::parse(message, &self.exts) else {
             // Parsing has not touched stream state. Later rejection paths can have.
             wake.no_events();
@@ -527,6 +655,7 @@ impl Session {
     }
 
     pub fn handle_rtcp_receive(&mut self, now: Instant, message: &[u8], wake: &mut Wake) {
+        self.invalidate_timeout_gate();
         // According to spec, the outer enclosing SRTCP packet should always be a SR or RR,
         // even if it's irrelevant and empty.
         // In practice I'm not sure that is happening, because libWebRTC hates empty packets.
@@ -1278,7 +1407,8 @@ impl Session {
         // Figure out which, if any, queue to poll
         // The cluster_id is captured by the pacer at poll time, before register_send() might clear it
         let (midrid, cluster_id) = self.pacer.poll_queue()?;
-        let stream = self.streams.stream_tx_by_midrid(midrid)?;
+        // Listed, because the poll changes the stream's queue state.
+        let stream = self.streams.stream_tx_by_midrid_dirty(midrid)?;
         let Some(media) = self.medias.iter().find(|m| m.mid() == stream.mid()) else {
             trace!("Pacer pointed to mid {} which has no media", midrid.mid());
             return None;
@@ -1357,6 +1487,33 @@ impl Session {
             };
         }
 
+        if let Some(gate) = self.timeout_gate {
+            // Same as below: RTP mode has no receive or packetize deadline, and only listed
+            // send streams can hold unstamped packets.
+            let send_stream_at = self.streams.dirty_need_timeout().then(already_happened);
+            let bwe_at = self
+                .bwe
+                .as_ref()
+                .map(|bwe| bwe.poll_timeout())
+                .unwrap_or((None, Reason::BweDelayControl));
+            let gated = gate
+                .before_pacer
+                .soonest(self.pacer.poll_timeout())
+                .soonest((gate.paused_at, Reason::PauseCheck))
+                .soonest((send_stream_at, Reason::SendStream))
+                .soonest(bwe_at);
+            debug_assert_eq!(
+                gated,
+                self.poll_timeout_full(),
+                "gated poll_timeout differs"
+            );
+            return gated;
+        }
+
+        self.poll_timeout_full()
+    }
+
+    fn poll_timeout_full(&mut self) -> (Option<Instant>, Reason) {
         self.update_receive_recovery();
         let feedback_at = self.regular_feedback_at();
         let nack_at = self.nack_at();

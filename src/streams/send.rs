@@ -140,6 +140,10 @@ pub struct StreamTx {
     /// Requested padding, that has not been turned into packets yet.
     padding: usize,
 
+    /// Whether this stream is in [`Streams`][super::Streams]' list of send streams whose
+    /// queue may have changed since the pacer last saw it.
+    pub(crate) dirty: bool,
+
     /// Dummy packet for resends. Used between poll_packet and poll_packet_padding
     blank_packet: RtpPacket,
 
@@ -380,6 +384,7 @@ impl StreamTx {
             unpaced: None,
             resends: Resends::default(),
             padding: 0,
+            dirty: false,
             blank_packet: RtpPacket::blank(),
             rtx_cache: RtxCache::new(2000, DEFAULT_RTX_CACHE_DURATION),
             rtx_ratio_cap: DEFAULT_RTX_RATIO_CAP,
@@ -1221,6 +1226,24 @@ impl StreamTx {
         }
     }
 
+    /// [`Self::queue_state`] without side effects, to check a cached one.
+    #[cfg(debug_assertions)]
+    pub(crate) fn queue_state_peek(&self, now: Instant) -> QueueState {
+        let mut snapshot = self.send_queue.snapshot_peek(now);
+        if let Some(snapshot_resend) = self.queue_state_resend(now) {
+            snapshot.merge(&snapshot_resend);
+        }
+        if let Some(snapshot_padding) = self.queue_state_padding(now) {
+            snapshot.merge(&snapshot_padding);
+        }
+        QueueState {
+            midrid: self.midrid,
+            unpaced: self.unpaced.unwrap_or(true),
+            use_for_padding: self.padding_enabled(),
+            snapshot,
+        }
+    }
+
     fn queue_state_resend(&self, now: Instant) -> Option<QueueSnapshot> {
         if self.resends.is_empty() {
             return None;
@@ -1284,6 +1307,12 @@ impl StreamTx {
 
     pub(crate) fn padding_pt(&self) -> Option<Pt> {
         self.pt_for_padding
+    }
+
+    /// Whether padding was requested and is not all sent yet. A queue state with padding
+    /// does not age linearly, so the pacer needs a new one at every update.
+    pub(crate) fn has_padding(&self) -> bool {
+        self.padding > 0
     }
 
     pub(crate) fn generate_padding(&mut self, padding: usize) {

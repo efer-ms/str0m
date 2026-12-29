@@ -92,6 +92,30 @@ impl SendQueue {
         self.queue.back()
     }
 
+    /// [`Self::snapshot`] without moving the queue's time forward, to check a cached one.
+    #[cfg(debug_assertions)]
+    pub(crate) fn snapshot_peek(&self, now: Instant) -> QueueSnapshot {
+        let mut total = TotalQueue { ..self.total };
+        total.move_time_forward(now);
+        QueueSnapshot {
+            created_at: now,
+            byte_size: total.unsent_size,
+            packet_count: total.unsent_count as u32,
+            total_queue_time_origin: total.queue_time,
+            last_emitted: self.last_emitted,
+            first_unsent: self
+                .queue
+                .iter()
+                .find(|p| p.timestamp != not_happening())
+                .map(|p| p.timestamp),
+            priority: if total.unsent_count > 0 {
+                QueuePriority::Media
+            } else {
+                QueuePriority::Empty
+            },
+        }
+    }
+
     pub(crate) fn snapshot(&mut self, now: Instant) -> QueueSnapshot {
         self.total.move_time_forward(now);
 

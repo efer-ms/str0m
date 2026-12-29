@@ -20,6 +20,13 @@ pub struct NullPacer {
     unsent_since: Option<Instant>,
 }
 
+impl NullPacer {
+    #[cfg(debug_assertions)]
+    pub(crate) fn queue_states(&self) -> &[QueueState] {
+        &self.queue_states
+    }
+}
+
 impl Pacer for NullPacer {
     fn set_pacing_rate(&mut self, _padding_bitrate: Bitrate) {
         // We don't care
@@ -43,6 +50,17 @@ impl Pacer for NullPacer {
         self.unsent_since = None;
         self.queue_states.clear();
         self.queue_states.extend(iter);
+
+        None
+    }
+
+    fn handle_timeout_partial(
+        &mut self,
+        _now: Instant,
+        changed: impl Iterator<Item = QueueState>,
+    ) -> Option<PaddingRequest> {
+        self.unsent_since = None;
+        super::replace_queue_states(&mut self.queue_states, changed);
 
         None
     }

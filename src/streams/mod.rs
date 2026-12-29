@@ -136,6 +136,11 @@ pub(crate) struct Streams {
     /// All outgoing encoded streams.
     streams_tx: HashMap<Ssrc, StreamTx>,
 
+    /// Send streams whose queue may have changed since the pacer's last update: handed out
+    /// mutably (as to [`StreamTx::write_rtp`]), polled for a packet, or holding padding.
+    /// Each has [`StreamTx::dirty`] set, so a stream is listed once.
+    tx_dirty: Vec<Ssrc>,
+
     /// Non-media padding source. Its sequence counter survives media changes.
     probe_tx: StreamTx,
     probe_media: Option<(Mid, Pt)>,
@@ -178,6 +183,7 @@ impl Streams {
             rx_lookup: Default::default(),
             last_rx_lookup_cleanup: already_happened(),
             streams_tx: Default::default(),
+            tx_dirty: Vec::new(),
             probe_tx: StreamTx::new_probe(mtu_warn),
             probe_media: None,
             default_ssrc_tx: 0.into(), // this will be changed
@@ -361,6 +367,103 @@ impl Streams {
 
     pub fn stream_tx(&mut self, ssrc: &Ssrc) -> Option<&mut StreamTx> {
         self.streams_tx.get_mut(ssrc)
+    }
+
+    /// [`Self::stream_tx`] for a caller that may queue packets on the stream.
+    pub(crate) fn stream_tx_dirty(&mut self, ssrc: &Ssrc) -> Option<&mut StreamTx> {
+        let stream = self.streams_tx.get_mut(ssrc)?;
+        if !stream.dirty {
+            stream.dirty = true;
+            self.tx_dirty.push(*ssrc);
+        }
+        Some(stream)
+    }
+
+    /// [`Self::stream_tx_by_midrid`] for a caller that may change the stream's queue.
+    pub(crate) fn stream_tx_by_midrid_dirty(&mut self, midrid: MidRid) -> Option<&mut StreamTx> {
+        if midrid == MidRid(MID_PROBE, None) {
+            // The probe source is only queued while probing, when every update is a full one.
+            return self.stream_tx_by_midrid(midrid);
+        }
+        let (ssrc, stream) = self
+            .streams_tx
+            .iter_mut()
+            .find(|(_, s)| s.is_midrid(midrid))?;
+        if !stream.dirty {
+            stream.dirty = true;
+            self.tx_dirty.push(*ssrc);
+        }
+        Some(stream)
+    }
+
+    /// Whether a send stream holds packets that no timeout has stamped yet. Only listed
+    /// streams can: writing to a stream lists it. Same as [`Self::send_stream`], without
+    /// visiting every stream.
+    pub(crate) fn dirty_need_timeout(&self) -> bool {
+        self.tx_dirty
+            .iter()
+            .filter_map(|ssrc| self.streams_tx.get(ssrc))
+            .any(|s| s.need_timeout())
+    }
+
+    /// Stamps the packets queued on the listed send streams, as [`Self::handle_timeout`]
+    /// does for every stream.
+    pub(crate) fn handle_timeout_dirty_tx(
+        &mut self,
+        now: Instant,
+        medias: &[Media],
+        codecs: &CodecConfig,
+    ) {
+        for ssrc in &self.tx_dirty {
+            let Some(stream) = self.streams_tx.get_mut(ssrc) else {
+                continue;
+            };
+            let mid = stream.mid();
+            let get_media = move || (medias.iter().find(|m| m.mid() == mid).unwrap(), codecs);
+            stream.handle_timeout(now, get_media);
+        }
+    }
+
+    /// The queue states of the listed send streams.
+    pub(crate) fn dirty_queue_states(&mut self, now: Instant) -> impl Iterator<Item = QueueState> {
+        let Streams {
+            tx_dirty,
+            streams_tx,
+            ..
+        } = self;
+        tx_dirty
+            .iter()
+            .filter_map(move |ssrc| streams_tx.get_mut(ssrc).map(|s| s.queue_state(now)))
+    }
+
+    /// Unlists the send streams once the pacer has their states, except those holding
+    /// padding, whose state the pacer needs anew at every update.
+    pub(crate) fn clear_tx_dirty(&mut self) {
+        let Streams {
+            tx_dirty,
+            streams_tx,
+            ..
+        } = self;
+        tx_dirty.retain(|ssrc| {
+            let Some(stream) = streams_tx.get_mut(ssrc) else {
+                return false;
+            };
+            stream.dirty = stream.has_padding();
+            stream.dirty
+        });
+    }
+
+    /// The queue states a full pacer update would see now, when not probing.
+    #[cfg(debug_assertions)]
+    pub(crate) fn queue_states_peek(&self, now: Instant) -> Vec<QueueState> {
+        self.streams_tx
+            .values()
+            .map(|s| s.queue_state_peek(now))
+            .collect()
+    }
+
+    pub(crate) fn probe_media(&self) -> Option<(Mid, Pt)> {
+        self.probe_media
     }
 
     /// Lookup the "main" SSRC and mid for a given SSRC(main or RTX).
@@ -765,7 +868,7 @@ impl Streams {
         self.streams_rx.values().any(|s| s.nack_enabled())
     }
 
-    fn rx_lookup_at(&self) -> Instant {
+    pub(crate) fn rx_lookup_at(&self) -> Instant {
         self.last_rx_lookup_cleanup + RX_LOOKUP_CLEANUP_INTERVAL
     }
 }

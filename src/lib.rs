@@ -1574,6 +1574,7 @@ impl Rtc {
         let Rtc {
             session, readiness, ..
         } = self;
+        session.invalidate_timeout_gate();
 
         // This does not catch potential RIDs required to send simulcast, but
         // it's a good start. An error might arise later on RID mismatch.

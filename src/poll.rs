@@ -27,6 +27,7 @@
 use std::ops::{Deref, DerefMut};
 
 use crate::Rtc;
+use crate::sctp::RtcSctp;
 
 /// A `&mut Rtc` handle that re-polls the tree when it is used mutably.
 ///
@@ -64,6 +65,7 @@ impl<'a> RtcMut<'a> {
     /// what methods that don't narrow, or that return a `&mut` borrowed from
     /// the tree (which can't outlive a guard), use instead.
     pub(crate) fn mutate(&mut self) -> Mutation<'_> {
+        self.rtc.session.invalidate_timeout_gate();
         Mutation {
             rtc: self.rtc,
             events: true,
@@ -83,7 +85,30 @@ impl Deref for RtcMut<'_> {
 impl DerefMut for RtcMut<'_> {
     fn deref_mut(&mut self) -> &mut Rtc {
         self.rtc.readiness.wake();
+        // A mutation may move any session deadline.
+        self.rtc.session.invalidate_timeout_gate();
         self.rtc
+    }
+}
+
+impl RtcMut<'_> {
+    /// Mutable access for queueing packets on a send stream.
+    ///
+    /// Re-polls the tree like `deref_mut`, but keeps the session's saved deadlines: the
+    /// session lists every send stream handed out this way, and a timeout or poll that
+    /// follows looks at those streams only.
+    pub(crate) fn send_streams(&mut self) -> &mut Rtc {
+        self.rtc.readiness.wake();
+        self.rtc
+    }
+
+    /// Mutable access to SCTP alone, for data channels.
+    ///
+    /// Re-polls the tree like `deref_mut`, but keeps the session's saved deadlines, which no
+    /// SCTP change can move.
+    pub(crate) fn sctp(&mut self) -> &mut RtcSctp {
+        self.rtc.readiness.wake();
+        &mut self.rtc.sctp
     }
 }
 
