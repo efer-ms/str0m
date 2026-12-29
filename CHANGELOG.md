@@ -39,6 +39,8 @@
   * Put ICE candidates on the first bundled media section #1187
   * Expose local ICE candidate preference in `RtcConfig` #1180
   * Use provider SCTP randomness and return SCTP setup errors (breaking) #1170
+  * Avoid rescanning idle media streams and data channels for every packet #8
+  * Preserve data channel write capacity when reusing SCTP stream IDs #8
 
 # 0.26.0
 

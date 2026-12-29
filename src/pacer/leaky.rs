@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use super::Pacer;
@@ -9,7 +9,7 @@ use crate::bwe_::ProbeClusterConfig;
 use crate::bwe_::ProbeClusterState;
 use crate::bwe_::{log_pacer_media_debt, log_pacer_padding_debt};
 use crate::pacer::PacerReason;
-use crate::rtp_::{Bitrate, DataSize, MidRid, TwccClusterId};
+use crate::rtp_::{Bitrate, DataSize, MidRid, Ssrc, TwccClusterId};
 use crate::util::Soonest;
 
 const MAX_BITRATE: Bitrate = Bitrate::gbps(10);
@@ -19,6 +19,17 @@ const PACING: Duration = Duration::from_millis(40);
 /// Max size of a burst of paced media packets, to not risk overfilling socket buffers at
 /// high bitrates. Same as libwebrtc's `PacingController::kMaxBurstSize`.
 const MAX_BURST_SIZE: DataSize = DataSize::bytes(63_000);
+
+/// Queue target selected by the pacer (`None` SSRC identifies the probe fallback).
+type PollTarget = (Option<Ssrc>, MidRid);
+
+/// Lazily cached padding stream with the greatest `last_emitted`.
+#[derive(Debug, Default, Clone, Copy)]
+enum BestPadding {
+    #[default]
+    Dirty,
+    Clean(Option<(Option<Ssrc>, MidRid, Option<Instant>)>),
+}
 
 /// A leaky bucket pacer that can overshoot the target bitrate when required.
 pub struct LeakyBucketPacer {
@@ -40,10 +51,18 @@ pub struct LeakyBucketPacer {
     padding_debt: DataSize,
     /// The longest the average packet can spend in the queue before we force it to be drained.
     queue_limit: Duration,
-    /// The queue states given by last handle_timeout.
-    queue_states: Vec<QueueState>,
-    /// The next return value for `poll_queue``
-    next_poll_queue: Option<MidRid>,
+    /// Active (non-empty) queues updated incrementally by stream key (`None` = probe fallback).
+    non_empty: Vec<(Option<Ssrc>, QueueState)>,
+    /// O(1) index from stream key into `non_empty`.
+    non_empty_idx: HashMap<Option<Ssrc>, usize>,
+    /// Queues eligible for padding, storing `(midrid, last_emitted)`.
+    padding: HashMap<Option<Ssrc>, (MidRid, Option<Instant>)>,
+    /// Cached padding candidate with the greatest `last_emitted`.
+    best_padding: BestPadding,
+    /// Count of non-probe (`Some(ssrc)`) entries in `padding`.
+    media_padding_count: usize,
+    /// The next return value for `poll_queue`.
+    next_poll_queue: Option<(Option<Ssrc>, MidRid)>,
     /// Queue of probe clusters waiting to be executed
     probe_queue: VecDeque<ProbeClusterState>,
     /// Last completed probe cluster (to be consumed by check_probe_complete)
@@ -76,59 +95,13 @@ impl Pacer for LeakyBucketPacer {
         (next_handle_time, Reason::Pacer(PacerReason::Handle)).soonest(poll_at)
     }
 
-    fn handle_timeout(
-        &mut self,
-        now: Instant,
-        iter: impl Iterator<Item = QueueState>,
-    ) -> Option<PaddingRequest> {
-        // Clear the gate when time advances
-        self.needs_timeout_before_next_poll = false;
-
-        // Clear the poll time - it will be recalculated below if needed.
-        // This is important because if we return early (e.g., next_poll_queue is already set),
-        // we don't want the old Immediate timeout to keep firing.
-        self.next_poll_time = None;
-
-        // This is called periodically and whenever packet is queued.
-        self.queue_states.clear();
-        self.queue_states.extend(iter);
-
-        let elapsed = self.update_handle_time_and_get_elapsed(now);
-
-        self.clear_debt(elapsed);
-        self.maybe_update_adjusted_bitrate(now);
-
-        if let Some(request) = self.maybe_create_padding_request(now) {
-            self.next_poll_queue = Some(request.midrid);
-            return Some(request);
-        }
-
-        if self.next_poll_queue.is_some() {
-            return None;
-        }
-
-        let (next_poll_time_and_reason, queue) = self.next_poll(now)?;
-
-        if now < next_poll_time_and_reason.0 {
-            // We don't set this because between now and the neaxt poll, queue state can change such
-            // that we should poll a different queue i.e. media could be queued.
-            self.next_poll_queue = None;
-        } else {
-            self.next_poll_queue = queue.map(|q| q.midrid);
-        }
-
-        self.next_poll_time = Some(next_poll_time_and_reason);
-
-        None
-    }
-
-    fn poll_queue(&mut self) -> Option<(MidRid, Option<TwccClusterId>)> {
+    fn poll_queue(&mut self) -> Option<(Option<Ssrc>, MidRid, Option<TwccClusterId>)> {
         // GATE: Block if we need timeout first
         if self.needs_timeout_before_next_poll {
             return None;
         }
 
-        let next = self.next_poll_queue.take()?;
+        let (ssrc, midrid) = self.next_poll_queue.take()?;
 
         // Mark that we need timeout before next poll
         self.needs_timeout_before_next_poll = true;
@@ -137,7 +110,7 @@ impl Pacer for LeakyBucketPacer {
         // Capture the cluster ID at poll time, before register_send() might clear it
         let cluster_id = self.active_cluster();
 
-        Some((next, cluster_id))
+        Some((ssrc, midrid, cluster_id))
     }
 
     fn register_send(&mut self, now: Instant, packet_size: DataSize, _from: MidRid) {
@@ -177,12 +150,55 @@ impl LeakyBucketPacer {
             media_debt: DataSize::ZERO,
             padding_debt: DataSize::ZERO,
             queue_limit: DEFAULT_QUEUE_LIMIT,
-            queue_states: vec![],
+            non_empty: Vec::new(),
+            non_empty_idx: HashMap::new(),
+            padding: HashMap::new(),
+            best_padding: BestPadding::Dirty,
+            media_padding_count: 0,
             next_poll_queue: None,
             probe_queue: VecDeque::new(),
             completed_probe: None,
             needs_timeout_before_next_poll: true,
         }
+    }
+
+    /// Advance pacer state for `now` after applying incremental queue updates.
+    pub(crate) fn finish_timeout(&mut self, now: Instant) -> Option<PaddingRequest> {
+        // Clear the gate when time advances
+        self.needs_timeout_before_next_poll = false;
+
+        // Clear the poll time - it will be recalculated below if needed.
+        // This is important because if we return early (e.g., next_poll_queue is already set),
+        // we don't want the old Immediate timeout to keep firing.
+        self.next_poll_time = None;
+
+        let elapsed = self.update_handle_time_and_get_elapsed(now);
+
+        self.clear_debt(elapsed);
+        self.maybe_update_adjusted_bitrate(now);
+
+        if let Some(request) = self.maybe_create_padding_request(now) {
+            self.next_poll_queue = Some((request.ssrc, request.midrid));
+            return Some(request);
+        }
+
+        if self.next_poll_queue.is_some() {
+            return None;
+        }
+
+        let (next_poll_time_and_reason, queue) = self.next_poll(now)?;
+
+        if now < next_poll_time_and_reason.0 {
+            // We don't set this because between now and the next poll, queue state can change such
+            // that we should poll a different queue i.e. media could be queued.
+            self.next_poll_queue = None;
+        } else {
+            self.next_poll_queue = queue;
+        }
+
+        self.next_poll_time = Some(next_poll_time_and_reason);
+
+        None
     }
 
     /// Start executing a probe cluster.
@@ -248,43 +264,33 @@ impl LeakyBucketPacer {
         log_pacer_padding_debt!(self.padding_debt.as_bytes_usize());
     }
 
-    fn next_poll(&self, now: Instant) -> Option<((Instant, PacerReason), Option<&QueueState>)> {
+    fn next_poll(&self, now: Instant) -> Option<((Instant, PacerReason), Option<PollTarget>)> {
         // If we have never sent before, do so immediately on an arbitrary non-empty queue.
         if self.last_emitted.is_none() {
-            let mut queues = self
-                .queue_states
-                .iter()
-                .filter(|q| q.snapshot.packet_count > 0);
-
-            if let Some(queue) = queues.next() {
-                return Some(((now, PacerReason::FirstEver), Some(queue)));
+            if let Some(&(ssrc, ref queue)) = self.non_empty.first() {
+                return Some(((now, PacerReason::FirstEver), Some((ssrc, queue.midrid))));
             }
-        };
-
-        let unpaced = self
-            .queue_states
-            .iter()
-            .filter(|qs| qs.unpaced)
-            .filter_map(|qs| qs.snapshot.first_unsent.map(|t| (t, qs)))
-            .min_by_key(|(t, _)| *t);
-
-        // Unpaced packets (such as audio by default) are sent immediately.
-        if let Some((queued_at, qs)) = unpaced {
-            return Some(((queued_at, PacerReason::Unpaced), Some(qs)));
         }
 
-        let non_empty_queue = {
-            let non_empty_queues = self
-                .queue_states
-                .iter()
-                .filter(|q| q.snapshot.packet_count > 0);
+        let unpaced = self
+            .non_empty
+            .iter()
+            .filter(|(_, qs)| qs.unpaced)
+            .filter_map(|&(ssrc, ref qs)| qs.snapshot.first_unsent.map(|t| (t, ssrc, qs.midrid)))
+            .min_by_key(|(t, _, _)| *t);
 
-            // Send on the non-empty queue with the lowest priority that, was least recently
-            // sent on.
-            non_empty_queues.min_by_key(|q| (q.snapshot.priority, q.snapshot.last_emitted))
-        };
+        // Unpaced packets (such as audio by default) are sent immediately.
+        if let Some((queued_at, ssrc, midrid)) = unpaced {
+            return Some(((queued_at, PacerReason::Unpaced), Some((ssrc, midrid))));
+        }
 
-        if let Some(queue) = non_empty_queue {
+        // Send on the non-empty queue with the lowest priority that was least recently sent on.
+        let non_empty_queue = self
+            .non_empty
+            .iter()
+            .min_by_key(|(_, q)| (q.snapshot.priority, q.snapshot.last_emitted));
+
+        if let Some(&(ssrc, ref queue)) = non_empty_queue {
             if self.adjusted_bitrate > Bitrate::ZERO {
                 // Check if we're actively probing and should use probe-specific timing
                 let poll_at = if let Some(probe) = self.probe_queue.front() {
@@ -312,12 +318,11 @@ impl LeakyBucketPacer {
                     (time, PacerReason::Paced)
                 };
 
-                return Some((poll_at, Some(queue)));
+                return Some((poll_at, Some((ssrc, queue.midrid))));
             }
         }
 
-        let any_queue_for_padding = self.queue_states.iter().any(|q| q.use_for_padding);
-        if !any_queue_for_padding {
+        if self.padding.is_empty() {
             return None;
         }
 
@@ -360,10 +365,14 @@ impl LeakyBucketPacer {
             self.pacing_bitrate
         };
 
+        if self.non_empty.is_empty() {
+            return;
+        }
+
         let (queue_time, queued_packets, queue_size) =
-            self.queue_states
+            self.non_empty
                 .iter()
-                .fold((Duration::ZERO, 0, DataSize::ZERO), |acc, q| {
+                .fold((Duration::ZERO, 0, DataSize::ZERO), |acc, (_, q)| {
                     (
                         acc.0 + q.snapshot.total_queue_time(now),
                         acc.1 + q.snapshot.packet_count,
@@ -401,27 +410,19 @@ impl LeakyBucketPacer {
     /// allows padding, otherwise returns `None`.
     fn maybe_create_padding_request(&mut self, now: Instant) -> Option<PaddingRequest> {
         // Queues must be empty.
-        let all_queues_empty = self
-            .queue_states
-            .iter()
-            .all(|q| q.snapshot.packet_count == 0);
-        if !all_queues_empty {
+        if !self.non_empty.is_empty() {
             return None;
         }
 
         // We must have a queue that supports padding.
-        let maybe_queue = self
-            .queue_states
-            .iter()
-            .filter(|q| q.use_for_padding)
-            .max_by_key(|q| q.snapshot.last_emitted);
+        let maybe_queue = self.best_padding_queue();
 
         if maybe_queue.is_none() {
             // No padding queue, no probes.
             self.probe_queue.clear();
         }
 
-        let queue = maybe_queue?;
+        let (ssrc, midrid) = maybe_queue?;
 
         // Check for PROBE padding FIRST (bypasses debt checks)
         // Active probes need padding to hit their target bitrate when there's insufficient media.
@@ -441,7 +442,8 @@ impl LeakyBucketPacer {
             };
 
             return Some(PaddingRequest {
-                midrid: queue.midrid,
+                ssrc,
+                midrid,
                 padding: padding_size.as_bytes_usize(),
             });
         }
@@ -459,7 +461,8 @@ impl LeakyBucketPacer {
         let padding = (self.padding_bitrate * PADDING_BURST_INTERVAL).as_bytes_usize();
 
         Some(PaddingRequest {
-            midrid: queue.midrid,
+            ssrc,
+            midrid,
             padding,
         })
     }
@@ -477,6 +480,118 @@ impl LeakyBucketPacer {
         };
 
         self.next_poll_time = Some((time, PacerReason::Immediate));
+    }
+
+    /// Clear tracked queue states while retaining backing capacities.
+    pub(crate) fn reset_queues(&mut self) {
+        self.non_empty.clear();
+        self.non_empty_idx.clear();
+        self.padding.clear();
+        self.best_padding = BestPadding::Clean(None);
+        self.media_padding_count = 0;
+    }
+
+    /// Incrementally update a single stream's queue state.
+    pub(crate) fn update_queue(&mut self, key: Option<Ssrc>, state: QueueState) {
+        if state.snapshot.packet_count > 0 {
+            if let Some(&idx) = self.non_empty_idx.get(&key) {
+                self.non_empty[idx].1 = state;
+            } else {
+                let idx = self.non_empty.len();
+                self.non_empty.push((key, state));
+                self.non_empty_idx.insert(key, idx);
+            }
+        } else {
+            self.remove_non_empty(key);
+        }
+
+        if state.use_for_padding {
+            let midrid = state.midrid;
+            let last_emitted = state.snapshot.last_emitted;
+            let prev = self.padding.insert(key, (midrid, last_emitted));
+            if prev.is_none() && key.is_some() {
+                self.media_padding_count += 1;
+            }
+            match self.best_padding {
+                BestPadding::Dirty => {}
+                BestPadding::Clean(None) => {
+                    self.best_padding = BestPadding::Clean(Some((key, midrid, last_emitted)));
+                }
+                BestPadding::Clean(Some((best_key, _, best_emitted))) => {
+                    if key == best_key {
+                        if last_emitted >= best_emitted {
+                            self.best_padding =
+                                BestPadding::Clean(Some((key, midrid, last_emitted)));
+                        } else {
+                            self.best_padding = BestPadding::Dirty;
+                        }
+                    } else if last_emitted > best_emitted {
+                        self.best_padding = BestPadding::Clean(Some((key, midrid, last_emitted)));
+                    }
+                }
+            }
+        } else {
+            self.remove_padding(key);
+        }
+    }
+
+    /// Remove a deleted stream from the pacer's active and padding sets.
+    pub(crate) fn remove_queue(&mut self, key: Option<Ssrc>) {
+        self.remove_non_empty(key);
+        self.remove_padding(key);
+    }
+
+    pub(crate) fn has_media_padding(&self) -> bool {
+        self.media_padding_count > 0
+    }
+
+    fn remove_non_empty(&mut self, key: Option<Ssrc>) {
+        let Some(idx) = self.non_empty_idx.remove(&key) else {
+            return;
+        };
+        self.non_empty.swap_remove(idx);
+        if let Some(&(moved_key, _)) = self.non_empty.get(idx) {
+            self.non_empty_idx.insert(moved_key, idx);
+        }
+    }
+
+    fn remove_padding(&mut self, key: Option<Ssrc>) {
+        if self.padding.remove(&key).is_none() {
+            return;
+        }
+        if key.is_some() {
+            self.media_padding_count -= 1;
+        }
+        if matches!(self.best_padding, BestPadding::Clean(Some((best_key, _, _))) if best_key == key)
+        {
+            self.best_padding = BestPadding::Dirty;
+        }
+    }
+
+    fn best_padding_queue(&mut self) -> Option<(Option<Ssrc>, MidRid)> {
+        if let BestPadding::Clean(v) = self.best_padding {
+            return v.map(|(k, m, _)| (k, m));
+        }
+        let best = self
+            .padding
+            .iter()
+            .max_by_key(|(_, (_, emitted))| *emitted)
+            .map(|(&k, &(m, e))| (k, m, e));
+        self.best_padding = BestPadding::Clean(best);
+        best.map(|(k, m, _)| (k, m))
+    }
+
+    #[cfg(test)]
+    pub fn handle_timeout(
+        &mut self,
+        now: Instant,
+        iter: impl Iterator<Item = QueueState>,
+    ) -> Option<PaddingRequest> {
+        self.reset_queues();
+        for (idx, q) in iter.enumerate() {
+            self.update_queue(Some(Ssrc::from(idx as u32)), q);
+        }
+        self.finish_timeout(now)
     }
 }
 
@@ -510,7 +625,7 @@ mod test {
             ProbeKind::Initial,
         ));
         let request = pacer.handle_timeout(now, std::iter::once(queue)).unwrap();
-        let (midrid, cluster) = pacer.poll_queue().unwrap();
+        let (_, midrid, cluster) = pacer.poll_queue().unwrap();
         assert_eq!(cluster, Some(0.into()));
         pacer.register_send(now, request.padding.into(), midrid);
         assert!(pacer.handle_timeout(now, std::iter::once(queue)).is_none());
@@ -1013,7 +1128,7 @@ mod test {
         }
 
         let mut burst = DataSize::ZERO;
-        while let Some((qid, _)) = pacer.poll_queue() {
+        while let Some((_, qid, _)) = pacer.poll_queue() {
             let packet = queue.next_packet().unwrap();
             pacer.register_send(at, DataSize::from(packet.size()), qid);
             queue.register_send(qid, at);
@@ -1035,7 +1150,7 @@ mod test {
     }
 
     fn assert_poll_success<F>(
-        pacer: &mut impl Pacer,
+        pacer: &mut LeakyBucketPacer,
         queue: &mut Queue,
         now: Instant,
         msg: &str,
@@ -1044,7 +1159,7 @@ mod test {
     where
         F: Fn(QueuedPacket),
     {
-        let (qid, _cluster_id) = pacer.poll_queue().expect(msg);
+        let (_, qid, _cluster_id) = pacer.poll_queue().expect(msg);
         let packet = queue.next_packet().unwrap();
         let packet_size = packet.size();
         do_asserts(packet);
@@ -1066,7 +1181,7 @@ mod test {
     }
 
     fn enqueue_packet_noisy(
-        pacer: &mut impl Pacer,
+        pacer: &mut LeakyBucketPacer,
         queue: &mut Queue,
         seq_no: u16,
         size: usize,
@@ -1088,7 +1203,7 @@ mod test {
         handle_timeout_noisy(pacer, queue, now);
     }
 
-    fn handle_timeout_noisy(pacer: &mut impl Pacer, queue: &mut Queue, now: Instant) {
+    fn handle_timeout_noisy(pacer: &mut LeakyBucketPacer, queue: &mut Queue, now: Instant) {
         queue.update_average_queue_time(now);
         if let Some(padding_request) = pacer.handle_timeout(now, queue.queue_state(now)) {
             queue.generate_padding(padding_request.padding, now);
@@ -1175,7 +1290,7 @@ mod test {
             }
 
             let timeout = {
-                if let Some((midrid, _cluster_id)) = pacer.poll_queue() {
+                if let Some((_, midrid, _cluster_id)) = pacer.poll_queue() {
                     let packet = queue
                         .next_packet()
                         .unwrap_or_else(|| panic!("Should have a packet for {:?}", midrid));
@@ -1473,6 +1588,32 @@ mod test {
                     PacketKind::Padding => write!(f, "padding"),
                 }
             }
+        }
+    }
+
+    #[test]
+    fn incremental_padding_preserves_ssrc_targets() {
+        let now = Instant::now();
+        let midrid = MidRid("a".into(), None);
+        let queue = QueueState {
+            midrid,
+            unpaced: false,
+            use_for_padding: true,
+            snapshot: QueueSnapshot {
+                created_at: now,
+                ..Default::default()
+            },
+        };
+        for ssrc in [None, Some(Ssrc::from(42))] {
+            let mut pacer = LeakyBucketPacer::new(Bitrate::mbps(1));
+            pacer.set_padding_rate(Bitrate::kbps(100));
+            pacer.update_queue(ssrc, queue);
+            let request = pacer.finish_timeout(now).expect("padding request");
+            assert_eq!(request.ssrc, ssrc);
+            assert_eq!(request.midrid, midrid);
+            assert!(request.padding > 0);
+            assert_eq!(pacer.poll_queue(), Some((ssrc, midrid, None)));
+            pacer.register_send(now, request.padding.into(), midrid);
         }
     }
 }

@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use crate::rtp_::MidRid;
+use crate::rtp_::{MidRid, Ssrc};
 use crate::util::not_happening;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +79,8 @@ pub struct QueueState {
 /// A request to generate a specific amount of padding.
 #[derive(Debug, Clone, Copy)]
 pub struct PaddingRequest {
+    /// The stream SSRC when known (`None` for the probe fallback or trait tests).
+    pub ssrc: Option<Ssrc>,
     /// The Mid that should generate and queue the padding.
     pub midrid: MidRid,
     /// The amount of padding in bytes to generate.

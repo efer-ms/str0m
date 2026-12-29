@@ -69,6 +69,16 @@ pub(crate) struct Session {
     // might be spliced in somewhere.
     pub medias: Vec<Media>,
 
+    /// Conservative sticky flags to skip empty scans in `poll_event`.
+    has_media_events: bool,
+    has_tx_events: bool,
+    has_rx_events: bool,
+
+    /// Cached result of `probe_media()`; `None` means dirty and must be recomputed.
+    cached_probe_media: Option<Option<(Mid, Pt)>>,
+    /// Other padding sources can change eligibility even when the fallback stays the same.
+    probe_eligibility_dirty: bool,
+
     // The actual RTP encoded streams.
     pub streams: Streams,
 
@@ -199,6 +209,11 @@ impl Session {
         Session {
             id,
             medias: vec![],
+            has_media_events: false,
+            has_tx_events: false,
+            has_rx_events: false,
+            cached_probe_media: None,
+            probe_eligibility_dirty: false,
             streams: Streams::new(enable_stats, *config.mtu.end(), config.pause_threshold),
             app: None,
             reordering_size_audio: config.reordering_size_audio,
@@ -309,7 +324,7 @@ impl Session {
 
         let do_nack = now >= self.nack_at().unwrap_or(not_happening());
 
-        self.streams.handle_timeout(
+        let any_paused = self.streams.handle_timeout(
             now,
             sender_ssrc,
             do_nack,
@@ -320,6 +335,9 @@ impl Session {
             },
             &mut self.feedback_tx,
         );
+        if any_paused {
+            self.has_rx_events = true;
+        }
 
         // Flush any pending RRTRs as a DLRR alongside the Sender Report compound packet.
         // We piggyback on the SR cadence so the DLRR doesn't generate extra standalone
@@ -376,7 +394,11 @@ impl Session {
         // sending media section has both a transport sequence extension and a
         // payload type supporting TWCC feedback. No prior media packet or RTX
         // stream is required. The Direct API uses its configured capabilities.
-        let probe_media = self.srtp_tx.as_ref().and_then(|_| self.probe_media());
+        let probe_media = if self.srtp_tx.is_some() {
+            self.probe_media()
+        } else {
+            None
+        };
         let do_probe = probe_media.is_some();
         let bwe = self.bwe.as_mut()?;
 
@@ -391,10 +413,12 @@ impl Session {
             }
         }
 
-        // Check if active probe just completed
         if let Some(cluster_id) = self.pacer.check_probe_complete(now) {
             bwe.end_probe(now, cluster_id);
-            self.streams.set_probe_media(None);
+            // Consecutive clusters can share a binding, but not a padding burst.
+            if let Some(probe) = self.streams.stream_tx_by_midrid(MidRid(MID_PROBE, None)) {
+                probe.reset_buffers();
+            }
         }
         probe_media
     }
@@ -407,25 +431,61 @@ impl Session {
         }
 
         let probe_media = probe_media.filter(|_| self.pacer.active_cluster().is_some());
-        self.streams.set_probe_media(probe_media);
-        let medias = &self.medias;
-        let codecs = &self.codec_config;
-        let iter = self.streams.send_queue_states(now, |mid, pt| {
-            // Reuse the already-validated fallback binding when it matches.
-            probe_media == Some((mid, pt))
-                || medias
-                    .iter()
-                    .find(|m| m.mid() == mid)
-                    .is_some_and(|media| Self::probe_pt(media, codecs, Some(pt)).is_some())
-        });
+        let padding_request = match &mut self.pacer {
+            PacerImpl::Null(pacer) => {
+                let stale = pacer.begin_timeout(now);
+                self.streams
+                    .update_dirty_tx_states(now, stale, |ssrc, midrid, count| {
+                        pacer.update_queue(ssrc, midrid, count);
+                    });
+                return;
+            }
+            PacerImpl::LeakyBucket(pacer) => {
+                let probe_changed = self.streams.set_probe_media(probe_media);
+                let refresh_padding = probe_media.is_some() && self.probe_eligibility_dirty;
+                self.probe_eligibility_dirty = false;
+                let medias = &self.medias;
+                let codecs = &self.codec_config;
+                let can_probe = |mid, pt| {
+                    // Reuse the already-validated fallback binding when it matches.
+                    probe_media == Some((mid, pt))
+                        || medias
+                            .iter()
+                            .find(|m| m.mid() == mid)
+                            .is_some_and(|media| Self::probe_pt(media, codecs, Some(pt)).is_some())
+                };
+                if probe_changed || refresh_padding {
+                    pacer.reset_queues();
+                    for (key, state) in self.streams.send_queue_states_with_ssrc(now, can_probe) {
+                        pacer.update_queue(key, state);
+                    }
+                } else {
+                    self.streams.update_dirty_tx_queue_states(
+                        now,
+                        probe_media.is_some(),
+                        can_probe,
+                        |ssrc, maybe_state| match maybe_state {
+                            Some(state) => pacer.update_queue(Some(ssrc), state),
+                            None => pacer.remove_queue(Some(ssrc)),
+                        },
+                    );
+                    if probe_media.is_some() {
+                        let use_for_padding = !pacer.has_media_padding();
+                        let state = self.streams.probe_queue_state(now, use_for_padding);
+                        pacer.update_queue(None, state);
+                    }
+                }
+                pacer.finish_timeout(now)
+            }
+        };
 
-        let Some(padding_request) = self.pacer.handle_timeout(now, iter) else {
+        let Some(padding_request) = padding_request else {
             return;
         };
 
         let stream = self
             .streams
-            .stream_tx_by_midrid(padding_request.midrid)
+            .stream_tx_for_padding(padding_request.ssrc, padding_request.midrid)
             .expect("pacer to use an existing stream");
 
         stream.generate_padding(padding_request.padding);
@@ -433,10 +493,16 @@ impl Session {
 
     // Use a negotiated PT and MID so browser transports can route the packet to
     // their receive-side congestion controller before discarding the empty payload.
-    fn probe_media(&self) -> Option<(Mid, Pt)> {
-        self.medias.iter().find_map(|media| {
+    fn probe_media(&mut self) -> Option<(Mid, Pt)> {
+        if let Some(cached) = self.cached_probe_media {
+            return cached;
+        }
+        let computed = self.medias.iter().find_map(|media| {
             Self::probe_pt(media, &self.codec_config, None).map(|pt| (media.mid(), pt))
-        })
+        });
+        self.cached_probe_media = Some(computed);
+        self.probe_eligibility_dirty = true;
+        computed
     }
 
     // A regular padding source needs feedback for its actual payload type;
@@ -663,7 +729,7 @@ impl Session {
             }
         };
 
-        let mut stream = mapped.and_then(|(_, ssrc)| self.streams.stream_rx(&ssrc));
+        let mut stream = mapped.and_then(|(_, ssrc)| self.streams.stream_rx_for_rtp(&ssrc));
         let maybe_params = if header.ssrc.is_probe() {
             self.probe_payload_params.as_ref()
         } else {
@@ -769,7 +835,7 @@ impl Session {
         // like A -> B -> A. When we go back to A, we must keep the ROC.
         update_max_seq(&mut self.max_rx_seq_lookup, header.ssrc, seq_no);
 
-        let Some(stream) = stream else {
+        let Some(mut stream) = stream else {
             return;
         };
         // A receive stream exists only when MID/SSRC mapping succeeded.
@@ -778,6 +844,9 @@ impl Session {
         // Register reception in nack registers.
         let receipt_outer =
             stream.update_register(now, &header, clock_rate, is_repair, seq_no, is_repair);
+        if receipt_outer.unpaused {
+            self.has_rx_events = true;
+        }
 
         // RED-recovered packets (frame mode) are collected here and delivered after the
         // primary, filling single-packet losses from the next packet's redundancy.
@@ -1016,14 +1085,23 @@ impl Session {
             }
 
             if fb.is_for_rx() {
-                let Some(stream) = self.streams.stream_rx(&fb.ssrc()) else {
+                let Some(stream) = self.streams.stream_rx_for_rtcp(&fb.ssrc()) else {
                     continue;
                 };
+                if matches!(fb, RtcpFb::SenderInfo(_)) {
+                    self.has_rx_events = true;
+                }
                 stream.handle_rtcp(now, fb);
             } else {
+                if matches!(fb, RtcpFb::SrReq(_)) {
+                    self.streams.invalidate_sr_cache();
+                }
                 let Some(stream) = self.streams.stream_tx(&fb.ssrc()) else {
                     continue;
                 };
+                if matches!(fb, RtcpFb::Pli(_) | RtcpFb::Fir(_) | RtcpFb::Remb(_)) {
+                    self.has_tx_events = true;
+                }
                 stream.handle_rtcp(now, fb);
             }
         }
@@ -1088,35 +1166,55 @@ impl Session {
 
         // This must be before pending_packet.take() since we need to emit the unpaused event
         // before the first packet causing the unpause.
-        if let Some(paused) = self.streams.poll_stream_paused() {
+        if self.has_rx_events
+            && let Some(paused) = self.streams.poll_stream_paused()
+        {
             return Some(Event::StreamPaused(paused));
         }
 
-        if self.rtp_mode {
-            if let Some(packet) = self.pending_packet.take() {
-                return Some(Event::RtpPacket(packet));
-            }
+        if self.rtp_mode
+            && let Some(packet) = self.pending_packet.take()
+        {
+            return Some(Event::RtpPacket(packet));
         }
 
-        if let Some(req) = self.streams.poll_keyframe_request() {
+        if self.has_tx_events
+            && let Some(req) = self.streams.poll_keyframe_request()
+        {
             return Some(Event::KeyframeRequest(req));
         }
 
-        if let Some(report) = self.streams.poll_sender_feedback() {
-            return Some(Event::SenderFeedback(report));
+        if self.has_rx_events {
+            if let Some(report) = self.streams.poll_sender_feedback() {
+                return Some(Event::SenderFeedback(report));
+            }
+            self.has_rx_events = false;
         }
 
-        if let Some((mid, bitrate)) = self.streams.poll_remb_request() {
-            return Some(Event::EgressBitrateEstimate(BweKind::Remb {
-                estimate: bitrate,
-                mid,
-            }));
+        if self.has_tx_events {
+            if let Some((mid, bitrate)) = self.streams.poll_remb_request() {
+                return Some(Event::EgressBitrateEstimate(BweKind::Remb {
+                    estimate: bitrate,
+                    mid,
+                }));
+            }
+            self.has_tx_events = false;
         }
 
+        if self.has_media_events {
+            if let Some(ev) = self.poll_media_event() {
+                return Some(ev);
+            }
+            self.has_media_events = false;
+        }
+
+        None
+    }
+
+    fn poll_media_event(&mut self) -> Option<Event> {
         for media in &mut self.medias {
             if media.need_open_event {
                 media.need_open_event = false;
-
                 return Some(Event::MediaAdded(MediaAdded {
                     mid: media.mid(),
                     kind: media.kind(),
@@ -1133,7 +1231,6 @@ impl Session {
                 }));
             }
         }
-
         None
     }
 
@@ -1145,7 +1242,7 @@ impl Session {
             let mid = media.mid();
             for (rid, buf) in media.receive_buffers() {
                 let deadline = buf.recovery_candidate().and_then(|(range, received)| {
-                    match self.streams.stream_rx_by_midrid(MidRid(mid, rid)) {
+                    match self.streams.stream_rx_by_midrid_ref(MidRid(mid, rid)) {
                         Some(stream) => stream.recovery_deadline(range, received),
                         None => received.checked_add(Duration::from_millis(300)),
                     }
@@ -1277,8 +1374,11 @@ impl Session {
 
         // Figure out which, if any, queue to poll
         // The cluster_id is captured by the pacer at poll time, before register_send() might clear it
-        let (midrid, cluster_id) = self.pacer.poll_queue()?;
-        let stream = self.streams.stream_tx_by_midrid(midrid)?;
+        let (ssrc, midrid, cluster_id) = self.pacer.poll_queue()?;
+        let stream = match ssrc {
+            Some(ssrc) => self.streams.stream_tx(&ssrc)?,
+            None => self.streams.stream_tx_by_midrid(midrid)?,
+        };
         let Some(media) = self.medias.iter().find(|m| m.mid() == stream.mid()) else {
             trace!("Pacer pointed to mid {} which has no media", midrid.mid());
             return None;
@@ -1401,7 +1501,7 @@ impl Session {
         self.medias.iter().any(|m| m.mid() == mid) || self.app.is_some_and(|app| app.mid == mid)
     }
 
-    fn regular_feedback_at(&self) -> Option<Instant> {
+    fn regular_feedback_at(&mut self) -> Option<Instant> {
         self.streams.regular_feedback_at(self.intervals)
     }
 
@@ -1409,7 +1509,7 @@ impl Session {
         self.streams.paused_at()
     }
 
-    fn nack_at(&self) -> Option<Instant> {
+    fn nack_at(&mut self) -> Option<Instant> {
         // Paused streams stop counting as NACK-enabled once their pending retries finish,
         // so an idle session doesn't wake every NACK_MIN_INTERVAL for as long as it lives.
         if !self.streams.any_nack_enabled() {
@@ -1473,8 +1573,13 @@ impl Session {
         self.medias.len() + usize::from(self.app.is_some())
     }
 
-    pub fn add_media(&mut self, media: Media) {
+    pub fn add_media(&mut self, media: Media) -> &mut Media {
+        if media.need_open_event || media.need_changed_event {
+            self.has_media_events = true;
+        }
+        self.cached_probe_media = None;
         self.medias.push(media);
+        self.medias.last_mut().unwrap()
     }
 
     pub fn medias(&self) -> &[Media] {
@@ -1484,6 +1589,7 @@ impl Session {
     pub fn remove_media(&mut self, mid: Mid) {
         self.medias.retain(|media| media.mid() != mid);
         self.streams.remove_streams_by_mid(mid);
+        self.cached_probe_media = None;
     }
 
     fn configure_pacer(&mut self) {
@@ -1509,7 +1615,7 @@ impl Session {
         self.pacer.set_pacing_rate(result.pacing_rate);
     }
 
-    fn has_active_outgoing_media(&self) -> bool {
+    fn has_active_outgoing_media(&mut self) -> bool {
         // Direct API media has no SDP remote payload list, so Media::disabled()
         // is not an availability check here. Use the same negotiated/configured
         // sending capabilities as probing, including TWCC feedback.
@@ -1563,6 +1669,8 @@ impl Session {
         }
 
         media.set_direction(direction);
+        self.has_media_events = true;
+        self.cached_probe_media = None;
 
         if old_dir.is_sending() && !direction.is_sending() {
             self.streams.reset_buffers_tx(mid);
@@ -1604,6 +1712,15 @@ impl Session {
     /// Checks whether the SRTP contexts are up.
     pub fn is_connected(&self) -> bool {
         self.srtp_rx.is_some() && self.srtp_tx.is_some()
+    }
+
+    pub fn mark_media_events(&mut self) {
+        self.has_media_events = true;
+        self.cached_probe_media = None;
+    }
+
+    pub(crate) fn invalidate_probe_media(&mut self) {
+        self.cached_probe_media = None;
     }
 }
 
@@ -1663,6 +1780,9 @@ fn update_max_seq(map: &mut HashMap<Ssrc, SeqNoWindow>, ssrc: Ssrc, seq_no: SeqN
         .and_modify(|window| window.update(seq_no))
         .or_insert_with(|| SeqNoWindow::new(seq_no));
 }
+
+#[cfg(test)]
+mod incremental_tests;
 
 #[cfg(test)]
 mod tests {
