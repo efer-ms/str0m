@@ -1,8 +1,9 @@
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use str0m::format::Codec;
 use str0m::media::MediaKind;
-use str0m::net::Receive;
+use str0m::net::{Protocol, Receive};
 use str0m::rtp::{ExtensionValues, RawPacket, RtpWrite, SeqNo, Ssrc};
 use str0m::{Event, Input, Output, Rtc, RtcError};
 
@@ -192,12 +193,95 @@ pub fn srtp_replay_attack_frame_mode() -> Result<(), RtcError> {
     Ok(())
 }
 
+#[test]
+pub fn srtcp_replay_attack_keyframe_request() -> Result<(), RtcError> {
+    init_log();
+    init_crypto_default();
+
+    let (mut l, mut r) = connect_l_r();
+
+    // R sources a video stream that L requests keyframes for.
+    let mid = "vid".into();
+    let ssrc_l: Ssrc = 100.into();
+    let ssrc_r: Ssrc = 200.into();
+
+    l.direct_api().declare_media(mid, MediaKind::Video);
+    l.direct_api().declare_stream_tx(ssrc_l, None, mid, None);
+    l.direct_api().expect_stream_rx(ssrc_r, None, mid, None);
+
+    r.direct_api().declare_media(mid, MediaKind::Video);
+    r.direct_api().declare_stream_tx(ssrc_r, None, mid, None);
+    r.direct_api().expect_stream_rx(ssrc_l, None, mid, None);
+
+    let max = l.last.max(r.last);
+    l.last = max;
+    r.last = max;
+
+    let mut srtcp_to_r = Vec::new();
+    l.direct_api().send_pli_feedback(ssrc_l, ssrc_r);
+
+    let deadline = max + Duration::from_secs(1);
+    while l.last < deadline || r.last < deadline {
+        progress_recording(&mut l, &mut r, 1, &mut srtcp_to_r)?;
+    }
+    assert_eq!(keyframe_requests(&r), 1);
+    assert!(!srtcp_to_r.is_empty());
+
+    // Replay every SRTCP packet L sent, after R has handled and reported the originals.
+    for packet in &srtcp_to_r {
+        let input = Input::Receive(
+            r.last,
+            Receive {
+                proto: packet.proto,
+                source: packet.source,
+                destination: packet.destination,
+                contents: (&*packet.contents).try_into()?,
+            },
+        );
+        r.span.in_scope(|| r.rtc.handle_input(input))?;
+    }
+
+    let deadline = l.last.max(r.last) + Duration::from_secs(1);
+    while l.last < deadline || r.last < deadline {
+        progress_with_replay(&mut l, &mut r, 1)?;
+    }
+    assert_eq!(keyframe_requests(&r), 1, "replayed PLI must be ignored");
+
+    Ok(())
+}
+
+fn keyframe_requests(rtc: &TestRtc) -> usize {
+    rtc.events
+        .iter()
+        .filter(|(_, e)| matches!(e, Event::KeyframeRequest(_)))
+        .count()
+}
+
+/// A datagram captured on its way from L to R.
+struct Captured {
+    proto: Protocol,
+    source: SocketAddr,
+    destination: SocketAddr,
+    contents: Vec<u8>,
+}
+
 pub fn progress_with_replay(
     l: &mut TestRtc,
     r: &mut TestRtc,
     replay: usize,
 ) -> Result<(), RtcError> {
-    let (f, t) = if l.last < r.last { (l, r) } else { (r, l) };
+    progress_recording(l, r, replay, &mut Vec::new())
+}
+
+/// Like [`progress_with_replay`], also keeping a copy of each SRTCP datagram L sends.
+fn progress_recording(
+    l: &mut TestRtc,
+    r: &mut TestRtc,
+    replay: usize,
+    srtcp_from_l: &mut Vec<Captured>,
+) -> Result<(), RtcError> {
+    let from_l = l.last < r.last;
+    let (f, t) = if from_l { (l, r) } else { (r, l) };
 
     loop {
         f.span
@@ -211,6 +295,14 @@ pub fn progress_with_replay(
             }
             Output::Transmit(v) => {
                 let data = v.contents;
+                if from_l && is_rtcp(&data) {
+                    srtcp_from_l.push(Captured {
+                        proto: v.proto,
+                        source: v.source,
+                        destination: v.destination,
+                        contents: data.to_vec(),
+                    });
+                }
                 for _ in 0..replay {
                     let input = Input::Receive(
                         f.last,
@@ -231,4 +323,9 @@ pub fn progress_with_replay(
     }
 
     Ok(())
+}
+
+/// RTP and RTCP share the first byte range; RTCP packet types are 192..=223 (RFC 5761).
+fn is_rtcp(data: &[u8]) -> bool {
+    data.len() >= 2 && data[0] >> 6 == 2 && (192..=223).contains(&data[1])
 }

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::panic::{RefUnwindSafe, UnwindSafe};
 
@@ -8,6 +9,7 @@ use crate::crypto::{AeadAes128GcmCipher, AeadAes256GcmCipher};
 use crate::crypto::{CryptoProvider, Sha1HmacProvider, SrtpProvider};
 use crate::io::DATAGRAM_MAX_PACKET_SIZE;
 
+use super::SeqNoWindow;
 use super::header::RtpHeader;
 
 // Common among various profiles(defined in RFC3711 Section 4.3)
@@ -46,6 +48,9 @@ const RX_SCRATCH_CAPACITY: usize = DATAGRAM_MAX_PACKET_SIZE + CTR_BUFFER_PADDING
 /// Start repeated warnings here, then double the failure count between reports.
 const DECRYPT_WARN_INITIAL_COUNT: u64 = 4_096;
 
+/// Upper bound on the number of SSRCs with an SRTCP replay window.
+const MAX_SRTCP_REPLAY_SSRCS: usize = 1024;
+
 impl SrtpContext {
     /// Create an SRTP context for the relevant profile using the provided keying material.
     pub fn new(
@@ -72,6 +77,7 @@ impl SrtpContext {
                     sha1_hmac_provider,
                     rx_scratch: Vec::with_capacity(RX_SCRATCH_CAPACITY),
                     decrypt_warnings: DecryptWarnings::default(),
+                    srtcp_replay: SrtcpReplay::default(),
                 }
             }
             SrtpProfile::AEAD_AES_128_GCM => {
@@ -88,6 +94,7 @@ impl SrtpContext {
                     sha1_hmac_provider,
                     rx_scratch: Vec::with_capacity(RX_SCRATCH_CAPACITY),
                     decrypt_warnings: DecryptWarnings::default(),
+                    srtcp_replay: SrtcpReplay::default(),
                 }
             }
             SrtpProfile::AEAD_AES_256_GCM => {
@@ -104,6 +111,7 @@ impl SrtpContext {
                     sha1_hmac_provider,
                     rx_scratch: Vec::with_capacity(RX_SCRATCH_CAPACITY),
                     decrypt_warnings: DecryptWarnings::default(),
+                    srtcp_replay: SrtcpReplay::default(),
                 }
             }
             _ => panic!("Unexpected SRTP profile: {profile:?}"),
@@ -147,6 +155,7 @@ impl SrtpContext {
             sha1_hmac_provider: provider.sha1_hmac_provider,
             rx_scratch: Vec::with_capacity(RX_SCRATCH_CAPACITY),
             decrypt_warnings: DecryptWarnings::default(),
+            srtcp_replay: SrtcpReplay::default(),
         }
     }
 
@@ -187,6 +196,7 @@ impl SrtpContext {
             sha1_hmac_provider: provider.sha1_hmac_provider,
             rx_scratch: Vec::with_capacity(RX_SCRATCH_CAPACITY),
             decrypt_warnings: DecryptWarnings::default(),
+            srtcp_replay: SrtcpReplay::default(),
         }
     }
 }
@@ -205,6 +215,8 @@ pub struct SrtpContext {
     /// to `unprotect_rtp` so we don't allocate a fresh `Vec` per packet.
     rx_scratch: Vec<u8>,
     decrypt_warnings: DecryptWarnings,
+    /// Replay protection for incoming SRTCP packets.
+    srtcp_replay: SrtcpReplay,
 }
 
 /// SrtpContext contains cipher contexts that can't observe broken invariants after a panic.
@@ -244,6 +256,69 @@ impl DecryptWarnings {
         );
         self.suppressed_srtp = 0;
         self.suppressed_srtcp = 0;
+    }
+}
+
+/// Replay windows for incoming SRTCP, one per sending SSRC (RFC 3711 §3.3.2).
+///
+/// Senders keep a separate SRTCP index per SSRC, so the windows are keyed by the
+/// SSRC of the first packet in the compound packet. At most [`MAX_SRTCP_REPLAY_SSRCS`]
+/// windows are kept; when a new SSRC arrives at the limit, the window that least
+/// recently accepted a packet is dropped.
+#[derive(Debug, Default)]
+struct SrtcpReplay {
+    windows: HashMap<u32, SrtcpReplayWindow>,
+    /// Counts accepted packets to order windows by recent use.
+    accepted: u64,
+}
+
+#[derive(Debug)]
+struct SrtcpReplayWindow {
+    window: SeqNoWindow,
+    last_accepted: u64,
+}
+
+impl SrtcpReplay {
+    /// Returns whether `srtcp_index` from `ssrc` is neither a replay nor too old.
+    fn accepts(&self, ssrc: u32, srtcp_index: u32) -> bool {
+        let index = u64::from(srtcp_index).into();
+        self.windows
+            .get(&ssrc)
+            .is_none_or(|w| w.window.accepts(index))
+    }
+
+    /// Records an authenticated packet.
+    fn update(&mut self, ssrc: u32, srtcp_index: u32) {
+        let index = u64::from(srtcp_index).into();
+        self.accepted += 1;
+
+        if let Some(w) = self.windows.get_mut(&ssrc) {
+            w.window.update(index);
+            w.last_accepted = self.accepted;
+            return;
+        }
+
+        if self.windows.len() >= MAX_SRTCP_REPLAY_SSRCS {
+            self.evict_least_recently_accepted();
+        }
+
+        let window = SrtcpReplayWindow {
+            window: SeqNoWindow::new(index),
+            last_accepted: self.accepted,
+        };
+        self.windows.insert(ssrc, window);
+    }
+
+    fn evict_least_recently_accepted(&mut self) {
+        let oldest = self
+            .windows
+            .iter()
+            .min_by_key(|(_, w)| w.last_accepted)
+            .map(|(ssrc, _)| *ssrc);
+
+        if let Some(ssrc) = oldest {
+            self.windows.remove(&ssrc);
+        }
     }
 }
 
@@ -572,7 +647,26 @@ impl SrtpContext {
     //
     //                  |--------------------------------------|
     //                              encrypted (aes)
+    //
+    // Replayed packets, and packets too old for the replay window, are rejected.
     pub fn unprotect_rtcp(&mut self, buf: &[u8]) -> Option<Vec<u8>> {
+        let (ssrc, srtcp_index) = self.rtcp.srtcp_ssrc_and_index(buf)?;
+
+        if !self.srtcp_replay.accepts(ssrc, srtcp_index) {
+            trace!("Ignoring replayed SRTCP ssrc: {ssrc} index: {srtcp_index}");
+            return None;
+        }
+
+        let output = self.decrypt_rtcp(buf)?;
+
+        // Only authenticated packets may move the window. A forged index far
+        // ahead would otherwise make every valid packet look too old.
+        self.srtcp_replay.update(ssrc, srtcp_index);
+
+        Some(output)
+    }
+
+    fn decrypt_rtcp(&mut self, buf: &[u8]) -> Option<Vec<u8>> {
         match &mut self.rtcp {
             Derived::Aes128CmSha1_80 { key, salt, dec, .. } => {
                 if buf.len() < SRTCP_HEADER_LEN + SRTCP_INDEX_LEN + Aes128CmSha1_80::HMAC_TAG_LEN {
@@ -1009,6 +1103,38 @@ impl Derived {
             Derived::AeadAes256Gcm { .. } => SrtpProfile::AEAD_AES_256_GCM,
         }
     }
+
+    /// Reads the SSRC and SRTCP index of an SRTCP packet without authenticating them.
+    fn srtcp_ssrc_and_index(&self, buf: &[u8]) -> Option<(u32, u32)> {
+        // AES-CM places the index before the tag, the AEAD profiles after it.
+        let (tag_len, tag_after_index) = match self {
+            Derived::Aes128CmSha1_80 { .. } => (Aes128CmSha1_80::HMAC_TAG_LEN, true),
+            Derived::AeadAes128Gcm { .. } => (AeadAes128Gcm::TAG_LEN, false),
+            Derived::AeadAes256Gcm { .. } => (AeadAes256Gcm::TAG_LEN, false),
+        };
+
+        if buf.len() < SRTCP_HEADER_LEN + SRTCP_INDEX_LEN + tag_len {
+            return None;
+        }
+
+        let idx_end = if tag_after_index {
+            buf.len() - tag_len
+        } else {
+            buf.len()
+        };
+        let idx_start = idx_end - SRTCP_INDEX_LEN;
+
+        let ssrc = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+        let e_and_si = u32::from_be_bytes([
+            buf[idx_start],
+            buf[idx_start + 1],
+            buf[idx_start + 2],
+            buf[idx_start + 3],
+        ]);
+
+        // The SRTCP index is the lower 31 bits, after the E-flag.
+        Some((ssrc, e_and_si & 0x7fff_ffff))
+    }
 }
 
 impl fmt::Debug for Derived {
@@ -1094,6 +1220,8 @@ mod test {
             let valid_rtp = context.protect_rtp(&plaintext_rtp, &header, 1, Vec::new());
             let plaintext_rtcp = [0x80, 201, 0, 2, 0, 0, 0, 1, 0, 0, 0, 0];
             let valid_rtcp = context.protect_rtcp(&plaintext_rtcp, Vec::new());
+            // Forgeries use an index that is not received, so they reach authentication.
+            let unreceived_rtcp = context.protect_rtcp(&plaintext_rtcp, Vec::new());
 
             assert_eq!(
                 context.unprotect_rtp(&valid_rtp, &header, 1).unwrap(),
@@ -1104,7 +1232,7 @@ mod test {
 
             // Corrupt both authentication tags.
             let mut rtp = valid_rtp.clone();
-            let mut rtcp = valid_rtcp.clone();
+            let mut rtcp = unreceived_rtcp;
             *rtp.last_mut().unwrap() ^= 1;
             let rtcp_tag_end = rtcp.len() - SRTCP_INDEX_LEN - 1;
             rtcp[rtcp_tag_end] ^= 1;
@@ -1129,7 +1257,8 @@ mod test {
 
             // Successful packets do not reset the warning budget or failure counts.
             assert!(context.unprotect_rtp(&valid_rtp, &header, 1).is_some());
-            assert!(context.unprotect_rtcp(&valid_rtcp).is_some());
+            let next_rtcp = context.protect_rtcp(&plaintext_rtcp, Vec::new());
+            assert!(context.unprotect_rtcp(&next_rtcp).is_some());
             assert!(context.unprotect_rtp(&rtp, &header, 1).is_none());
             assert!(context.unprotect_rtcp(&rtcp).is_none());
             assert_eq!(
@@ -1195,6 +1324,174 @@ mod test {
                 assert!(line.contains(&format!("failures={count} ")));
             }
         });
+    }
+
+    const PROFILES: [SrtpProfile; 3] = [
+        SrtpProfile::AES128_CM_SHA1_80,
+        SrtpProfile::AEAD_AES_128_GCM,
+        SrtpProfile::AEAD_AES_256_GCM,
+    ];
+
+    /// Returns a sender and receiver with the same keys.
+    fn srtcp_pair(profile: SrtpProfile) -> (SrtpContext, SrtpContext) {
+        let crypto = crate::crypto::test_default_provider();
+        let mat = KeyingMaterial::new(&vec![7; profile.keying_material_len()]);
+        let tx = SrtpContext::new(crypto, profile, &mat, true);
+        let rx = SrtpContext::new(crypto, profile, &mat, true);
+        (tx, rx)
+    }
+
+    /// Protects a receiver report from `ssrc` with the given SRTCP index.
+    fn srtcp_at(tx: &mut SrtpContext, ssrc: u32, index: u32) -> Vec<u8> {
+        let mut rr = [0x80, 201, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0];
+        rr[4..8].copy_from_slice(&ssrc.to_be_bytes());
+        tx.srtcp_index = index;
+        tx.protect_rtcp(&rr, Vec::new())
+    }
+
+    /// Overwrites the SRTCP index of a protected packet, keeping the E-flag set.
+    fn set_srtcp_index(profile: SrtpProfile, packet: &mut [u8], index: u32) {
+        let idx_end = if profile == SrtpProfile::AES128_CM_SHA1_80 {
+            packet.len() - Aes128CmSha1_80::HMAC_TAG_LEN
+        } else {
+            packet.len()
+        };
+        let idx_start = idx_end - SRTCP_INDEX_LEN;
+        packet[idx_start..idx_end].copy_from_slice(&(0x8000_0000 | index).to_be_bytes());
+    }
+
+    #[test]
+    fn srtcp_accepts_each_index_once() {
+        for profile in PROFILES {
+            let (mut tx, mut rx) = srtcp_pair(profile);
+            for index in 0..=10 {
+                let packet = srtcp_at(&mut tx, 1, index);
+                assert!(rx.unprotect_rtcp(&packet).is_some(), "{profile} {index}");
+                assert!(
+                    rx.unprotect_rtcp(&packet).is_none(),
+                    "{profile} {index} replay"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn srtcp_accepts_reordered_packets_within_the_window() {
+        for profile in PROFILES {
+            let (mut tx, mut rx) = srtcp_pair(profile);
+            let packets: Vec<_> = (0..=10).map(|i| srtcp_at(&mut tx, 1, i)).collect();
+
+            for index in [10, 8, 9, 5] {
+                assert!(
+                    rx.unprotect_rtcp(&packets[index]).is_some(),
+                    "{profile} {index}"
+                );
+            }
+            for index in [10, 8, 9, 5] {
+                assert!(
+                    rx.unprotect_rtcp(&packets[index]).is_none(),
+                    "{profile} {index}"
+                );
+            }
+            assert!(rx.unprotect_rtcp(&packets[7]).is_some(), "{profile}");
+        }
+    }
+
+    #[test]
+    fn srtcp_rejects_packets_older_than_the_window() {
+        for profile in PROFILES {
+            let (mut tx, mut rx) = srtcp_pair(profile);
+            let too_old = srtcp_at(&mut tx, 1, 72);
+            let oldest = srtcp_at(&mut tx, 1, 73);
+            assert!(rx.unprotect_rtcp(&srtcp_at(&mut tx, 1, 200)).is_some());
+
+            assert!(rx.unprotect_rtcp(&too_old).is_none(), "{profile}");
+            assert!(rx.unprotect_rtcp(&oldest).is_some(), "{profile}");
+        }
+    }
+
+    #[test]
+    fn forged_srtcp_does_not_move_the_replay_window() {
+        for profile in PROFILES {
+            let (mut tx, mut rx) = srtcp_pair(profile);
+            assert!(rx.unprotect_rtcp(&srtcp_at(&mut tx, 1, 10)).is_some());
+            let valid = srtcp_at(&mut tx, 1, 11);
+
+            for index in [1_000_000, 0x7fff_ffff] {
+                // A real packet whose index was changed in transit.
+                let mut moved = valid.clone();
+                set_srtcp_index(profile, &mut moved, index);
+                assert!(rx.unprotect_rtcp(&moved).is_none(), "{profile} {index}");
+
+                // A packet with a broken payload.
+                let mut tampered = srtcp_at(&mut tx, 1, index);
+                tampered[8] ^= 1;
+                assert!(rx.unprotect_rtcp(&tampered).is_none(), "{profile} {index}");
+            }
+
+            // A forgery must not use up the index of a genuine packet either.
+            let mut tampered = valid.clone();
+            tampered[8] ^= 1;
+            assert!(rx.unprotect_rtcp(&tampered).is_none(), "{profile}");
+
+            assert!(rx.unprotect_rtcp(&valid).is_some(), "{profile}");
+            assert!(rx.unprotect_rtcp(&srtcp_at(&mut tx, 1, 12)).is_some());
+        }
+    }
+
+    #[test]
+    fn srtcp_replay_window_handles_the_largest_index() {
+        for profile in PROFILES {
+            let (mut tx, mut rx) = srtcp_pair(profile);
+            let largest = srtcp_at(&mut tx, 1, 0x7fff_ffff);
+            assert!(rx.unprotect_rtcp(&srtcp_at(&mut tx, 1, 0)).is_some());
+            assert!(rx.unprotect_rtcp(&largest).is_some(), "{profile}");
+            assert!(rx.unprotect_rtcp(&largest).is_none(), "{profile}");
+
+            // The index must not wrap without a rekey (RFC 3711 §9.2).
+            assert!(rx.unprotect_rtcp(&srtcp_at(&mut tx, 1, 1)).is_none());
+            let oldest = 0x7fff_ffff - 127;
+            assert!(rx.unprotect_rtcp(&srtcp_at(&mut tx, 1, oldest)).is_some());
+            assert!(
+                rx.unprotect_rtcp(&srtcp_at(&mut tx, 1, oldest - 1))
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn srtcp_replay_windows_are_per_ssrc() {
+        for profile in PROFILES {
+            let (mut tx, mut rx) = srtcp_pair(profile);
+            assert!(rx.unprotect_rtcp(&srtcp_at(&mut tx, 1, 500)).is_some());
+            for index in 0..3 {
+                let packet = srtcp_at(&mut tx, 2, index);
+                assert!(rx.unprotect_rtcp(&packet).is_some(), "{profile} {index}");
+                assert!(rx.unprotect_rtcp(&packet).is_none(), "{profile} {index}");
+            }
+        }
+    }
+
+    #[test]
+    fn srtcp_replay_windows_are_bounded() {
+        let (mut tx, mut rx) = srtcp_pair(SrtpProfile::AEAD_AES_128_GCM);
+        let first = srtcp_at(&mut tx, 1, 0);
+        assert!(rx.unprotect_rtcp(&first).is_some());
+
+        for ssrc in 2..10_000 {
+            assert!(rx.unprotect_rtcp(&srtcp_at(&mut tx, ssrc, 0)).is_some());
+            assert!(rx.srtcp_replay.windows.len() <= MAX_SRTCP_REPLAY_SSRCS);
+
+            // SSRC 1 keeps sending, so its window is never the least recently used.
+            if ssrc % 100 == 0 {
+                let packet = srtcp_at(&mut tx, 1, ssrc / 100);
+                assert!(rx.unprotect_rtcp(&packet).is_some());
+            }
+        }
+
+        assert_eq!(rx.srtcp_replay.windows.len(), MAX_SRTCP_REPLAY_SSRCS);
+        assert!(rx.unprotect_rtcp(&first).is_none());
+        assert!(rx.unprotect_rtcp(&srtcp_at(&mut tx, 1, 50)).is_none());
     }
 
     #[test]
