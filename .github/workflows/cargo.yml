@@ -2,10 +2,9 @@ name: CI
 
 on:
   push:
-    branches: ["main"]
+    branches: ["main", "ms-ingest"]
   pull_request:
-  schedule:
-    - cron: "22 3 * * 5"
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
