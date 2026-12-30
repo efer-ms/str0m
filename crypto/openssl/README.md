@@ -11,6 +11,15 @@ The primary way to use this backend is via the `openssl` feature flag in `str0m`
 str0m = { version = "0.14", default-features = false, features = ["openssl"] }
 ```
 
+### Negotiated parameters
+
+The native DTLS 1.2 backend reports negotiated parameters on the connected event.
+With OpenSSL before 3.0, the server may report `key_exchange_group: None` because
+the group is no longer available after the handshake. With OpenSSL before 1.1.1
+or LibreSSL, `peer_signature_scheme` is `None` because the signature query is
+unavailable. Missing metadata does not change the handshake or fingerprint
+verification and does not mean that key exchange or authentication was skipped.
+
 ### DTLS 1.3 Support
 
 DTLS 1.3 support is present through the use of Dimpl. In order to enable this, you

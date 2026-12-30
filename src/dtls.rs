@@ -274,7 +274,7 @@ mod tests {
             let mut buf = [0; 2048];
             loop {
                 let timeout = match from.poll_output(&mut buf) {
-                    DtlsOutput::Connected => {
+                    DtlsOutput::Connected(_) => {
                         connected = true;
                         false
                     }

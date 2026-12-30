@@ -1,4 +1,4 @@
-﻿use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -7,10 +7,13 @@ use std::time::{Duration, Instant};
 
 use str0m::channel::{ChannelConfig, ChannelId, Reliability};
 use str0m::config::{DtlsVersion, Fingerprint};
-use str0m::crypto::dtls::ProtocolVersion;
+use str0m::crypto::dtls::{DtlsCipherSuite, PeerAuthentication, ProtocolVersion};
 use str0m::ice::IceCreds;
 use str0m::net::{Protocol, Receive};
-use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig, RtcError};
+use str0m::{
+    Candidate, Event, IceConnectionState, Input, NegotiatedParameters, Output, Rtc, RtcConfig,
+    RtcError,
+};
 use tracing::{Span, info_span};
 
 mod common;
@@ -406,6 +409,47 @@ fn run_direct_handshake(
         Some(expected),
         "Server negotiated DTLS version mismatch"
     );
+    let client_parameters = client_timing
+        .negotiated_parameters
+        .expect("Client Connected event");
+    let server_parameters = server_timing
+        .negotiated_parameters
+        .expect("Server Connected event");
+    assert_eq!(client_parameters.protocol_version, expected);
+    assert_eq!(server_parameters.protocol_version, expected);
+    assert_eq!(
+        client_parameters.srtp_profile,
+        server_parameters.srtp_profile
+    );
+    assert!(client_parameters.srtp_profile.is_some());
+    assert_eq!(
+        client_parameters.dtls_cipher_suite,
+        server_parameters.dtls_cipher_suite
+    );
+    assert!(matches!(
+        (expected, client_parameters.dtls_cipher_suite),
+        (ProtocolVersion::DTLS1_2, DtlsCipherSuite::Dtls12(_))
+            | (ProtocolVersion::DTLS1_3, DtlsCipherSuite::Dtls13(_))
+    ));
+    if let (Some(client_group), Some(server_group)) = (
+        client_parameters.key_exchange_group,
+        server_parameters.key_exchange_group,
+    ) {
+        assert_eq!(client_group, server_group);
+    }
+    for (parameters, provider) in [
+        (client_parameters, client_crypto_name.as_str()),
+        (server_parameters, server_crypto_name.as_str()),
+    ] {
+        assert_eq!(
+            parameters.peer_authentication,
+            PeerAuthentication::Certificate
+        );
+        if provider != "openssl" {
+            assert!(parameters.key_exchange_group.is_some());
+            assert!(parameters.peer_signature_scheme.is_some());
+        }
+    }
 
     Ok(())
 }
@@ -544,6 +588,7 @@ struct TimingReport {
     sent_data: Option<Instant>,
     received_data: Option<Instant>,
     dtls_protocol_version: Option<ProtocolVersion>,
+    negotiated_parameters: Option<NegotiatedParameters>,
 }
 
 impl TimingReport {
@@ -756,6 +801,9 @@ fn handle_event(
     outgoing: &Sender<Message>,
 ) {
     match event {
+        Event::Connected(parameters) => {
+            assert!(timing.negotiated_parameters.replace(*parameters).is_none());
+        }
         Event::IceConnectionStateChange(ice_state) => match ice_state {
             IceConnectionState::Checking if timing.ice_checking.is_none() => {
                 timing.ice_checking = Some(Instant::now());

@@ -254,10 +254,41 @@ fn api_connected_event() -> Result<(), RtcError> {
         progress(&mut l, &mut r)?;
     }
 
-    // Check that we received Connected event
-    let connected = l.events.iter().any(|(_, e)| matches!(e, Event::Connected));
-
-    assert!(connected, "Should have received Connected event");
+    let parameters = |peer: &TestRtc| {
+        let events: Vec<_> = peer
+            .events
+            .iter()
+            .filter_map(|(_, event)| {
+                let Event::Connected(parameters) = event else {
+                    return None;
+                };
+                Some(*parameters)
+            })
+            .collect();
+        assert_eq!(
+            events.len(),
+            1,
+            "Should receive exactly one Connected event"
+        );
+        events[0]
+    };
+    let left = parameters(&l);
+    let right = parameters(&r);
+    assert_eq!(left.protocol_version, right.protocol_version);
+    assert_eq!(left.srtp_profile, right.srtp_profile);
+    assert!(left.srtp_profile.is_some());
+    assert_eq!(left.dtls_cipher_suite, right.dtls_cipher_suite);
+    if let (Some(left_group), Some(right_group)) =
+        (left.key_exchange_group, right.key_exchange_group)
+    {
+        assert_eq!(left_group, right_group);
+    }
+    for parameters in [left, right] {
+        assert_eq!(
+            parameters.peer_authentication,
+            str0m::crypto::dtls::PeerAuthentication::Certificate
+        );
+    }
 
     Ok(())
 }

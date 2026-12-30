@@ -16,8 +16,12 @@ pub mod dtls {
     pub use dimpl::CryptoOperation as DtlsCryptoOperation;
     pub use dimpl::DtlsCertificate as DtlsCert;
     pub use dimpl::KeyingMaterial;
+    pub use dimpl::NegotiatedParameters;
     pub use dimpl::ProtocolVersion;
     pub use dimpl::SrtpProfile;
+    pub use dimpl::crypto::{Dtls12CipherSuite, Dtls13CipherSuite, SignatureScheme};
+    pub use dimpl::{DtlsCipherSuite, DtlsSignatureScheme, HashAlgorithm, NamedGroup};
+    pub use dimpl::{PeerAuthentication, SignatureAlgorithm};
     // Note: dimpl::Error is renamed to DtlsImplError to avoid conflict with str0m's DtlsError
     pub use dimpl::{Error as DtlsImplError, Output as DtlsOutput};
 }
