@@ -10,10 +10,8 @@ use str0m::config::{DtlsVersion, Fingerprint};
 use str0m::crypto::dtls::{DtlsCipherSuite, PeerAuthentication, ProtocolVersion};
 use str0m::ice::IceCreds;
 use str0m::net::{Protocol, Receive};
-use str0m::{
-    Candidate, Event, IceConnectionState, Input, NegotiatedParameters, Output, Rtc, RtcConfig,
-    RtcError,
-};
+use str0m::{Candidate, Event, IceConnectionState, Input, NegotiatedParameters};
+use str0m::{Output, Rtc, RtcConfig, RtcError};
 use tracing::{Span, info_span};
 
 mod common;
