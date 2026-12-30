@@ -3,7 +3,7 @@ use openssl::bn::BigNum;
 use openssl::ec::{EcGroup, EcKey};
 use openssl::hash::MessageDigest;
 use openssl::nid::Nid;
-use openssl::pkey::PKey;
+use openssl::pkey::{PKey, Private};
 use openssl::x509::extension::{BasicConstraints, ExtendedKeyUsage, KeyUsage};
 use openssl::x509::{X509Builder, X509NameBuilder};
 
@@ -16,6 +16,10 @@ pub(crate) fn generate_certificate_impl() -> Result<DtlsCert, CryptoError> {
     let ec_key = EcKey::generate(&group)?;
     let pkey = PKey::from_ec_key(ec_key)?;
 
+    generate_certificate_with_key(&pkey)
+}
+
+pub(crate) fn generate_certificate_with_key(pkey: &PKey<Private>) -> Result<DtlsCert, CryptoError> {
     // Build the X509 certificate
     let mut builder = X509Builder::new()?;
     builder.set_version(2)?; // X509 v3
@@ -38,7 +42,7 @@ pub(crate) fn generate_certificate_impl() -> Result<DtlsCert, CryptoError> {
     builder.set_subject_name(&name)?;
     builder.set_issuer_name(&name)?;
 
-    builder.set_pubkey(&pkey)?;
+    builder.set_pubkey(pkey)?;
 
     // Add extensions
     let basic_constraints = BasicConstraints::new().critical().ca().build()?;
@@ -58,7 +62,7 @@ pub(crate) fn generate_certificate_impl() -> Result<DtlsCert, CryptoError> {
     builder.append_extension(ext_key_usage)?;
 
     // Sign the certificate
-    builder.sign(&pkey, MessageDigest::sha256())?;
+    builder.sign(pkey, MessageDigest::sha256())?;
 
     let cert = builder.build();
 

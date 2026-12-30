@@ -738,6 +738,7 @@ use crypto::Fingerprint;
 
 mod dtls;
 use crate::crypto::dtls::DtlsOutput;
+pub use crate::crypto::dtls::NegotiatedParameters;
 use crate::crypto::{CryptoProvider, DtlsError, from_feature_flags};
 use crate::dtls::is_would_block;
 use dtls::Dtls;
@@ -990,8 +991,12 @@ struct SendAddr {
 pub enum Event {
     // =================== ICE related events ===================
 
-    /// Emitted when we got ICE connection and established DTLS.
-    Connected,
+    /// Emitted when we got ICE connection and established DTLS, with negotiated parameters.
+    ///
+    /// Native OpenSSL before 3.0 may omit `key_exchange_group` on the server.
+    /// OpenSSL before 1.1.1 and LibreSSL omit `peer_signature_scheme`.
+    /// These missing values do not mean that key exchange or authentication was skipped.
+    Connected(NegotiatedParameters),
 
     /// ICE connection state changes tells us whether the [`Rtc`] instance is
     /// connected to the peer or not.
@@ -1767,17 +1772,17 @@ impl Rtc {
         }
 
         // Poll DTLS output - collect packets, handle events
-        let mut just_connected = false;
+        let mut just_connected = None;
         loop {
             match self.dtls.poll_output(&mut self.dtls_buf) {
                 DtlsOutput::Packet(_) => {
                     unreachable!("We don't expect DTLS packets here since we use poll_packet");
                 }
-                DtlsOutput::Connected => {
+                DtlsOutput::Connected(parameters) => {
                     if !self.dtls_connected {
                         debug!("DTLS connected");
                         self.dtls_connected = true;
-                        just_connected = true;
+                        just_connected = Some(parameters);
                     }
                 }
                 DtlsOutput::KeyingMaterial(km, profile) => {
@@ -1842,8 +1847,8 @@ impl Rtc {
             }
         }
 
-        if just_connected {
-            return Ok(Some(Output::Event(Event::Connected)));
+        if let Some(parameters) = just_connected {
+            return Ok(Some(Output::Event(Event::Connected(parameters))));
         }
 
         while let Some(e) = self.sctp.poll() {

@@ -5,6 +5,8 @@ use std::panic::UnwindSafe;
 use std::time::{Duration, Instant};
 use std::{io, mem};
 
+use foreign_types::ForeignTypeRef;
+use openssl::nid::Nid;
 use openssl::pkey::PKey;
 use openssl::srtp::SrtpProfileId;
 use openssl::ssl::{HandshakeError, MidHandshakeSslStream, Ssl};
@@ -13,9 +15,14 @@ use openssl::ssl::{SslOptions, SslStream, SslVerifyMode};
 use openssl::x509::X509;
 
 use str0m_proto::DATAGRAM_MTU_TARGET;
+use str0m_proto::crypto::dtls::PeerAuthentication;
+use str0m_proto::crypto::dtls::{Dtls12CipherSuite, DtlsCipherSuite};
 use str0m_proto::crypto::dtls::{DtlsCert, DtlsCryptoError, DtlsCryptoOperation};
 use str0m_proto::crypto::dtls::{DtlsImplError, DtlsInstance, DtlsOutput, DtlsProvider};
+#[cfg(ossl111)]
+use str0m_proto::crypto::dtls::{DtlsSignatureScheme, HashAlgorithm, SignatureAlgorithm};
 use str0m_proto::crypto::dtls::{KeyingMaterial, ProtocolVersion, SrtpProfile};
+use str0m_proto::crypto::dtls::{NamedGroup, NegotiatedParameters};
 use str0m_proto::crypto::{CryptoError, DtlsVersion};
 
 // ============================================================================
@@ -98,6 +105,7 @@ struct TlsStream<S> {
     active: Option<bool>,
     state: State<S>,
     keying_mat: Option<(KeyingMaterial, SrtpProfile, Vec<u8>)>,
+    negotiated: Option<NegotiatedParameters>,
     exported: bool,
 }
 
@@ -121,6 +129,7 @@ where
             active: None,
             state: State::Init(ssl, stream),
             keying_mat: None,
+            negotiated: None,
             exported: false,
         }
     }
@@ -163,6 +172,7 @@ where
 
         if !self.exported {
             let keying_mat = export_srtp_keying_material(v)?;
+            self.negotiated = Some(negotiated_parameters(v.ssl(), keying_mat.1)?);
             self.exported = true;
             self.keying_mat = Some(keying_mat);
         }
@@ -269,6 +279,198 @@ fn export_srtp_keying_material<S>(
     Ok((mat, srtp_profile, peer_cert_der))
 }
 
+fn negotiated_parameters(
+    ssl: &openssl::ssl::SslRef,
+    srtp_profile: SrtpProfile,
+) -> io::Result<NegotiatedParameters> {
+    unsafe extern "C" {
+        fn SSL_CIPHER_get_id(cipher: *const openssl_sys::SSL_CIPHER) -> libc::c_ulong;
+    }
+    let cipher = ssl
+        .current_cipher()
+        .ok_or_else(|| io::Error::other("No negotiated DTLS cipher suite"))?;
+    // The low two bytes are the wire ID, including on OpenSSL before 1.1.1.
+    let cipher_id = unsafe { SSL_CIPHER_get_id(cipher.as_ptr()) } as u16;
+    #[cfg(ossl111)]
+    let peer_signature_scheme = Some(peer_signature_scheme(ssl)?);
+    #[cfg(not(ossl111))]
+    let peer_signature_scheme = {
+        warn!("This SSL library cannot report the peer handshake signature scheme");
+        None
+    };
+
+    Ok(NegotiatedParameters {
+        protocol_version: ProtocolVersion::DTLS1_2,
+        srtp_profile: Some(srtp_profile),
+        dtls_cipher_suite: DtlsCipherSuite::Dtls12(Dtls12CipherSuite::from_u16(cipher_id)),
+        key_exchange_group: negotiated_group(ssl)?,
+        peer_signature_scheme,
+        peer_authentication: PeerAuthentication::Certificate,
+    })
+}
+
+fn negotiated_group(ssl: &openssl::ssl::SslRef) -> io::Result<Option<NamedGroup>> {
+    // OpenSSL 3 exposes the selected group directly; older versions expose
+    // the peer's ephemeral key instead.
+    #[cfg(ossl300)]
+    let nid = unsafe { openssl_sys::SSL_ctrl(ssl.as_ptr(), 134, 0, std::ptr::null_mut()) } as i32;
+    #[cfg(not(ossl300))]
+    let nid = {
+        use foreign_types::ForeignType;
+        let mut key = std::ptr::null_mut();
+        let ok = unsafe {
+            openssl_sys::SSL_ctrl(
+                ssl.as_ptr(),
+                109,
+                0,
+                (&mut key as *mut *mut openssl_sys::EVP_PKEY).cast(),
+            )
+        };
+        if ok != 1 {
+            warn!("OpenSSL cannot report the negotiated key exchange group");
+            return Ok(None);
+        }
+        let key = unsafe { PKey::<openssl::pkey::Public>::from_ptr(key) };
+        match key.id() {
+            #[cfg(any(ossl111, libressl370))]
+            openssl::pkey::Id::X25519 => openssl::pkey::Id::X25519.as_raw(),
+            #[cfg(ossl111)]
+            openssl::pkey::Id::X448 => openssl::pkey::Id::X448.as_raw(),
+            openssl::pkey::Id::EC => key.ec_key()?.group().curve_name().map_or(0, |v| v.as_raw()),
+            _ => 0,
+        }
+    };
+    if nid == 0 {
+        return Ok(None);
+    }
+    // Provider-defined groups carry the IANA group ID instead of an OpenSSL NID.
+    if nid & 0x1000000 != 0 {
+        return Ok(Some(NamedGroup::from_u16(nid as u16)));
+    }
+
+    let name = Nid::from_raw(nid).short_name()?;
+    let group = match name {
+        "prime192v1" => 19,
+        "prime256v1" => 23,
+        "X25519" => 29,
+        "X448" => 30,
+        "ffdhe2048" => 256,
+        "ffdhe3072" => 257,
+        "ffdhe4096" => 258,
+        "ffdhe6144" => 259,
+        "ffdhe8192" => 260,
+        name => {
+            const CURVES: &[&str] = &[
+                "sect163k1",
+                "sect163r1",
+                "sect163r2",
+                "sect193r1",
+                "sect193r2",
+                "sect233k1",
+                "sect233r1",
+                "sect239k1",
+                "sect283k1",
+                "sect283r1",
+                "sect409k1",
+                "sect409r1",
+                "sect571k1",
+                "sect571r1",
+                "secp160k1",
+                "secp160r1",
+                "secp160r2",
+                "secp192k1",
+                "prime192v1",
+                "secp224k1",
+                "secp224r1",
+                "secp256k1",
+                "prime256v1",
+                "secp384r1",
+                "secp521r1",
+                "brainpoolP256r1",
+                "brainpoolP384r1",
+                "brainpoolP512r1",
+            ];
+            let Some(index) = CURVES.iter().position(|v| *v == name) else {
+                return Err(io::Error::other(format!(
+                    "Unknown negotiated DTLS group: {name}"
+                )));
+            };
+            (index + 1) as u16
+        }
+    };
+    Ok(Some(NamedGroup::from_u16(group)))
+}
+
+#[cfg(ossl111)]
+fn peer_signature_scheme(ssl: &openssl::ssl::SslRef) -> io::Result<DtlsSignatureScheme> {
+    unsafe extern "C" {
+        fn SSL_get_peer_signature_type_nid(ssl: *const openssl_sys::SSL, nid: *mut i32) -> i32;
+    }
+    let mut digest = 0;
+    let mut signature = 0;
+    // SSL_get_peer_signature_nid is a macro around SSL_ctrl.
+    let digest_ok =
+        unsafe { openssl_sys::SSL_ctrl(ssl.as_ptr(), 108, 0, (&mut digest as *mut i32).cast()) };
+    let signature_ok = unsafe { SSL_get_peer_signature_type_nid(ssl.as_ptr(), &mut signature) };
+    if digest_ok != 1 || signature_ok != 1 {
+        return Err(io::Error::other(
+            "No verified DTLS peer handshake signature",
+        ));
+    }
+
+    let hash = match Nid::from_raw(digest) {
+        Nid::SHA1 => HashAlgorithm::SHA1,
+        Nid::SHA224 => HashAlgorithm::SHA224,
+        Nid::SHA256 => HashAlgorithm::SHA256,
+        Nid::SHA384 => HashAlgorithm::SHA384,
+        Nid::SHA512 => HashAlgorithm::SHA512,
+        Nid::UNDEF => HashAlgorithm::None,
+        _ => {
+            return Err(io::Error::other(format!(
+                "Unknown DTLS signature digest: {digest}"
+            )));
+        }
+    };
+    let (hash, signature) = match Nid::from_raw(signature) {
+        Nid::RSAENCRYPTION => (hash, SignatureAlgorithm::RSA),
+        Nid::DSA => (hash, SignatureAlgorithm::DSA),
+        Nid::X9_62_ID_ECPUBLICKEY => (hash, SignatureAlgorithm::ECDSA),
+        Nid::RSASSAPSS => {
+            let peer_key = ssl
+                .peer_certificate()
+                .ok_or_else(|| io::Error::other("No peer certificate"))?
+                .public_key()?;
+            let base = if peer_key.id() == openssl::pkey::Id::RSA_PSS {
+                9
+            } else {
+                4
+            };
+            let offset = match hash {
+                HashAlgorithm::SHA256 => 0,
+                HashAlgorithm::SHA384 => 1,
+                HashAlgorithm::SHA512 => 2,
+                _ => return Err(io::Error::other("Unsupported RSA-PSS digest")),
+            };
+            (
+                HashAlgorithm::from_u8(8),
+                SignatureAlgorithm::from_u8(base + offset),
+            )
+        }
+        nid if nid.as_raw() == openssl::pkey::Id::ED25519.as_raw() => {
+            (HashAlgorithm::from_u8(8), SignatureAlgorithm::from_u8(7))
+        }
+        nid if nid.as_raw() == openssl::pkey::Id::ED448.as_raw() => {
+            (HashAlgorithm::from_u8(8), SignatureAlgorithm::from_u8(8))
+        }
+        _ => {
+            return Err(io::Error::other(format!(
+                "Unknown DTLS signature type: {signature}"
+            )));
+        }
+    };
+    Ok(DtlsSignatureScheme::Dtls12 { hash, signature })
+}
+
 impl<S> io::Read for TlsStream<S>
 where
     S: io::Read + io::Write + UnwindSafe,
@@ -322,7 +524,7 @@ struct OsslDtlsImpl {
 
 impl OsslDtlsImpl {
     fn new(cert: &DtlsCert, mtu: usize) -> Result<Self, CryptoError> {
-        let context = dtls_create_ctx(cert)?;
+        let context = dtls_create_ctx_builder(cert)?.build();
         let ssl = dtls_ssl_create(&context, mtu)?;
         Ok(OsslDtlsImpl {
             tls: TlsStream::new(ssl, IoBuffer::default()),
@@ -414,9 +616,10 @@ impl OsslDtlsImpl {
     }
 }
 
-fn dtls_create_ctx(cert: &DtlsCert) -> Result<SslContext, CryptoError> {
+fn dtls_create_ctx_builder(cert: &DtlsCert) -> Result<SslContextBuilder, CryptoError> {
     let mut ctx = SslContextBuilder::new(SslMethod::dtls())?;
 
+    ctx.set_max_proto_version(Some(openssl::ssl::SslVersion::DTLS1_2))?;
     ctx.set_cipher_list(DTLS_CIPHERS)?;
 
     let srtp_profiles = {
@@ -447,7 +650,7 @@ fn dtls_create_ctx(cert: &DtlsCert) -> Result<SslContext, CryptoError> {
     options.insert(SslOptions::NO_QUERY_MTU);
     ctx.set_options(options);
 
-    Ok(ctx.build())
+    Ok(ctx)
 }
 
 fn dtls_ssl_create(ctx: &SslContext, mtu: usize) -> Result<Ssl, CryptoError> {
@@ -628,7 +831,12 @@ impl DtlsInstance for OsslDtlsInstance {
         // Return connected event
         if self.inner.is_connected() && !self.connected_emitted {
             self.connected_emitted = true;
-            return DtlsOutput::Connected;
+            let parameters = self
+                .inner
+                .tls
+                .negotiated
+                .expect("an established DTLS stream has negotiated parameters");
+            return DtlsOutput::Connected(parameters);
         }
 
         // Return peer certificate DER
@@ -829,6 +1037,148 @@ mod tests {
 
     const HANDSHAKE_ROUNDS: usize = 20;
 
+    #[test]
+    #[cfg(ossl111)]
+    fn reports_negotiated_parameters() {
+        check_negotiated_parameters(
+            "ECDHE-ECDSA-AES128-GCM-SHA256",
+            "P-256:P-384",
+            "ECDSA+SHA384",
+            0xc02b,
+            NamedGroup::Secp256r1,
+            HashAlgorithm::SHA384,
+            SignatureAlgorithm::ECDSA,
+        );
+        check_negotiated_parameters(
+            "ECDHE-ECDSA-AES256-GCM-SHA384",
+            "P-384:P-256",
+            "ECDSA+SHA256",
+            0xc02c,
+            NamedGroup::Secp384r1,
+            HashAlgorithm::SHA256,
+            SignatureAlgorithm::ECDSA,
+        );
+        check_negotiated_parameters(
+            "ECDHE-RSA-AES128-GCM-SHA256",
+            "P-256",
+            "rsa_pss_rsae_sha256",
+            0xc02f,
+            NamedGroup::Secp256r1,
+            HashAlgorithm::from_u8(8),
+            SignatureAlgorithm::from_u8(4),
+        );
+        check_negotiated_parameters(
+            "ECDHE-RSA-AES128-GCM-SHA256",
+            "P-256",
+            "rsa_pkcs1_sha256",
+            0xc02f,
+            NamedGroup::Secp256r1,
+            HashAlgorithm::SHA256,
+            SignatureAlgorithm::RSA,
+        );
+    }
+
+    #[cfg(ossl111)]
+    fn check_negotiated_parameters(
+        cipher: &str,
+        group: &str,
+        signature: &str,
+        expected_cipher: u16,
+        expected_group: NamedGroup,
+        expected_hash: HashAlgorithm,
+        expected_signature: SignatureAlgorithm,
+    ) {
+        let mut client = configured_instance(true, cipher, group, signature);
+        let mut server = configured_instance(false, cipher, group, signature);
+        client.handle_timeout(Instant::now()).unwrap();
+
+        for _ in 0..HANDSHAKE_ROUNDS {
+            for packet in drain_output(&mut client).0 {
+                server.inner.handle_receive(&packet).unwrap();
+                server.collect_output();
+            }
+            for packet in drain_output(&mut server).0 {
+                client.inner.handle_receive(&packet).unwrap();
+                client.collect_output();
+            }
+            if client.inner.is_connected() && server.inner.is_connected() {
+                let client_parameters = client.inner.tls.negotiated.unwrap();
+                let server_parameters = server.inner.tls.negotiated.unwrap();
+                #[cfg(ossl300)]
+                assert_eq!(client_parameters, server_parameters);
+                assert_eq!(
+                    client_parameters.dtls_cipher_suite,
+                    server_parameters.dtls_cipher_suite
+                );
+                assert_eq!(
+                    client_parameters.peer_signature_scheme,
+                    server_parameters.peer_signature_scheme
+                );
+                if let Some(group) = server_parameters.key_exchange_group {
+                    assert_eq!(group, expected_group);
+                }
+                for dtls in [&client, &server] {
+                    let State::Established(stream) = &dtls.inner.tls.state else {
+                        panic!("handshake must have completed");
+                    };
+                    assert_eq!(stream.ssl().version_str(), "DTLSv1.2");
+                }
+                assert_eq!(client_parameters.protocol_version, ProtocolVersion::DTLS1_2);
+                assert!(client_parameters.srtp_profile.is_some());
+                assert_eq!(
+                    client_parameters.dtls_cipher_suite,
+                    DtlsCipherSuite::Dtls12(Dtls12CipherSuite::from_u16(expected_cipher))
+                );
+                assert_eq!(client_parameters.key_exchange_group, Some(expected_group));
+                assert_eq!(
+                    client_parameters.peer_signature_scheme,
+                    Some(DtlsSignatureScheme::Dtls12 {
+                        hash: expected_hash,
+                        signature: expected_signature,
+                    })
+                );
+                assert_eq!(
+                    client_parameters.peer_authentication,
+                    PeerAuthentication::Certificate
+                );
+                return;
+            }
+        }
+        panic!("DTLS handshake did not complete");
+    }
+
+    #[cfg(ossl111)]
+    fn configured_instance(
+        active: bool,
+        cipher: &str,
+        group: &str,
+        signature: &str,
+    ) -> OsslDtlsInstance {
+        let curve = if signature == "ECDSA+SHA384" {
+            Nid::SECP384R1
+        } else {
+            Nid::X9_62_PRIME256V1
+        };
+        let key = if signature.starts_with("rsa") {
+            let key = openssl::rsa::Rsa::generate(2048).unwrap();
+            PKey::from_rsa(key).unwrap()
+        } else {
+            let certificate_group = openssl::ec::EcGroup::from_curve_name(curve).unwrap();
+            let key = openssl::ec::EcKey::generate(&certificate_group).unwrap();
+            PKey::from_ec_key(key).unwrap()
+        };
+        let cert = crate::cert::generate_certificate_with_key(&key).unwrap();
+        let mut context = dtls_create_ctx_builder(&cert).unwrap();
+        context.set_cipher_list(cipher).unwrap();
+        context.set_groups_list(group).unwrap();
+        context.set_sigalgs_list(signature).unwrap();
+        let ssl = dtls_ssl_create(&context.build(), DATAGRAM_MTU_TARGET).unwrap();
+        let mut instance = OsslDtlsInstance::new(&cert, DATAGRAM_MTU_TARGET).unwrap();
+        instance.inner.tls = TlsStream::new(ssl, IoBuffer::default());
+        instance.set_active(active);
+        instance
+    }
+
     /// Poll until idle, returning the packets to send and the events for the application.
     fn drain_output(dtls: &mut OsslDtlsInstance) -> (Vec<Vec<u8>>, Vec<Event>) {
         let mut buf = [0; 2048];
@@ -839,7 +1189,7 @@ mod tests {
             let handshake_timeout_pending = dtls.next_timeout.is_some();
             match dtls.poll_output(&mut buf) {
                 DtlsOutput::Packet(packet) => packets.push(packet.to_vec()),
-                DtlsOutput::Connected => events.push(Event::Connected),
+                DtlsOutput::Connected(_) => events.push(Event::Connected),
                 DtlsOutput::ApplicationData(data) => events.push(Event::Data(data.to_vec())),
                 DtlsOutput::CloseNotify => events.push(Event::CloseNotify),
                 DtlsOutput::Timeout(_) if !handshake_timeout_pending => break,
