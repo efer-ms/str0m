@@ -5,6 +5,11 @@ pub use id::{Mid, Pt, Rid, SeqNo, SessionId, Ssrc, TwccClusterId, TwccSeq};
 mod seq_no_window;
 pub(crate) use seq_no_window::SeqNoWindow;
 
+mod seq_no_history;
+#[cfg(test)]
+pub(crate) use seq_no_history::MAX_SEQ_NO_HISTORY;
+pub(crate) use seq_no_history::SeqNoHistory;
+
 mod ext;
 pub use ext::{AbsCaptureTime, Chromaticity, HdrMetadata};
 pub use ext::{Extension, ExtensionMap, ExtensionSerializer, ExtensionValues};
