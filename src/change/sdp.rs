@@ -1170,6 +1170,7 @@ fn sync_medias<'a>(
                         &mut session.streams,
                         bundle_mids,
                     );
+                    session.mark_media_events();
 
                     continue;
                 }
@@ -1191,6 +1192,7 @@ fn sync_medias<'a>(
                     let retired_mid = session.medias[pos].mid();
                     session.medias.swap_remove(pos);
                     session.streams.remove_streams_by_mid(retired_mid);
+                    session.invalidate_probe_media();
                 }
             }
             _ => {

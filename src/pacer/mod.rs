@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use crate::Reason;
 use crate::bwe_::ProbeClusterConfig;
-use crate::rtp_::{Bitrate, DataSize, MidRid, TwccClusterId};
+use crate::rtp_::{Bitrate, DataSize, MidRid, Ssrc, TwccClusterId};
 
 mod control;
 pub(crate) use control::PacerControl;
@@ -77,18 +77,7 @@ impl Pacer for PacerImpl {
         }
     }
 
-    fn handle_timeout(
-        &mut self,
-        now: Instant,
-        iter: impl Iterator<Item = QueueState>,
-    ) -> Option<PaddingRequest> {
-        match self {
-            PacerImpl::Null(v) => v.handle_timeout(now, iter),
-            PacerImpl::LeakyBucket(v) => v.handle_timeout(now, iter),
-        }
-    }
-
-    fn poll_queue(&mut self) -> Option<(MidRid, Option<TwccClusterId>)> {
+    fn poll_queue(&mut self) -> Option<(Option<Ssrc>, MidRid, Option<TwccClusterId>)> {
         match self {
             PacerImpl::Null(v) => v.poll_queue(),
             PacerImpl::LeakyBucket(v) => v.poll_queue(),
@@ -118,17 +107,10 @@ pub trait Pacer {
     /// Poll for a timeout.
     fn poll_timeout(&self) -> (Option<Instant>, Reason);
 
-    /// Handle time moving forward, should be called periodically as indicated by [`Pacer::poll_timeout`].
-    fn handle_timeout(
-        &mut self,
-        now: Instant,
-        iter: impl Iterator<Item = QueueState>,
-    ) -> Option<PaddingRequest>;
-
-    /// Determines which mid to poll, if any.
+    /// Determines which stream to poll, if any.
     ///
-    /// Returns the MidRid to poll and the probe cluster ID if this packet belongs to a probe.
-    fn poll_queue(&mut self) -> Option<(MidRid, Option<TwccClusterId>)>;
+    /// Returns the SSRC when known, MidRid, and the probe cluster ID for probe packets.
+    fn poll_queue(&mut self) -> Option<(Option<Ssrc>, MidRid, Option<TwccClusterId>)>;
 
     /// Register a packet having been sent.
     ///
@@ -158,4 +140,46 @@ pub enum PacerReason {
     Padding,
     /// Immediate timeout for state keeping reasons
     Immediate,
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn incremental_api_delegates_to_both_pacers() {
+        let now = Instant::now();
+        let ssrc = Ssrc::from(42);
+        let midrid = MidRid("a".into(), None);
+        for mut pacer in [PacerImpl::null(), PacerImpl::leaky_bucket(Bitrate::mbps(1))] {
+            pacer.set_pacing_rate(Bitrate::mbps(1));
+            pacer.set_padding_rate(Bitrate::ZERO);
+            match &mut pacer {
+                PacerImpl::Null(v) => {
+                    v.begin_timeout(now);
+                    v.update_queue(ssrc, midrid, 1);
+                }
+                PacerImpl::LeakyBucket(v) => {
+                    v.update_queue(
+                        Some(ssrc),
+                        QueueState {
+                            midrid,
+                            unpaced: true,
+                            use_for_padding: false,
+                            snapshot: QueueSnapshot {
+                                created_at: now,
+                                packet_count: 1,
+                                first_unsent: Some(now),
+                                ..Default::default()
+                            },
+                        },
+                    );
+                    v.finish_timeout(now);
+                }
+            }
+            assert_eq!(pacer.poll_queue(), Some((Some(ssrc), midrid, None)));
+            pacer.register_send(now, DataSize::bytes(100), midrid);
+            assert_eq!(pacer.poll_queue(), None);
+        }
+    }
 }
