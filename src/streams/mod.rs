@@ -132,6 +132,12 @@ pub(crate) struct Streams {
     /// All incoming encoded streams.
     streams_rx: HashMap<Ssrc, StreamRx>,
 
+    /// Reverse index from receive RTX SSRC to main receive SSRC for O(1) lookups.
+    rtx_rx_to_main: HashMap<Ssrc, Ssrc>,
+
+    /// Set whenever a receive main or RTX SSRC is removed or replaced.
+    rx_ssrc_unpinned: bool,
+
     /// Each incoming SSRC is mapped to a Mid/Ssrc. The Ssrc in the value is for the case
     /// where the incoming SSRC is for an RTX and we want the "main".
     rx_lookup: HashMap<Ssrc, RxLookup>,
@@ -200,6 +206,8 @@ impl Streams {
     pub(crate) fn new(enable_stats: bool, mtu_warn: usize, pause_threshold: Duration) -> Self {
         Self {
             streams_rx: Default::default(),
+            rtx_rx_to_main: Default::default(),
+            rx_ssrc_unpinned: false,
             rx_lookup: Default::default(),
             last_rx_lookup_cleanup: already_happened(),
             streams_tx: Default::default(),
@@ -346,7 +354,17 @@ impl Streams {
         });
 
         if let Some(rtx) = rtx {
+            let prev_rtx = stream.rtx();
             stream.maybe_reset_rtx(rtx);
+            if prev_rtx != Some(rtx) {
+                if let Some(old_rtx) = prev_rtx {
+                    if self.rtx_rx_to_main.get(&old_rtx) == Some(&ssrc) {
+                        self.rtx_rx_to_main.remove(&old_rtx);
+                    }
+                    self.rx_ssrc_unpinned = true;
+                }
+                self.rtx_rx_to_main.insert(rtx, ssrc);
+            }
         }
 
         stream
@@ -356,8 +374,12 @@ impl Streams {
         let removed = self.streams_rx.remove(&ssrc);
         let existed = removed.is_some();
         if let Some(stream) = removed {
+            if let Some(rtx) = stream.rtx() {
+                self.remove_rtx_rx_index(rtx, ssrc);
+            }
             self.pause_heap.free_slot(stream.pause_slot());
             self.invalidate_rx_caches();
+            self.rx_ssrc_unpinned = true;
         }
         self.rx_lookup.retain(|k, l| *k != ssrc && l.main != ssrc);
 
@@ -549,7 +571,13 @@ impl Streams {
 
     /// Whether `ssrc` is the main or RTX SSRC of a receive stream.
     pub(crate) fn has_stream_rx_or_rtx(&self, ssrc: Ssrc) -> bool {
-        self.stream_rx_by_ssrc_or_rtx(ssrc).is_some()
+        self.streams_rx.contains_key(&ssrc) || self.rtx_rx_to_main.contains_key(&ssrc)
+    }
+
+    /// Returns whether any receive main or RTX SSRC has been removed or replaced since
+    /// the last call, clearing the flag.
+    pub(crate) fn take_rx_ssrc_unpinned(&mut self) -> bool {
+        std::mem::replace(&mut self.rx_ssrc_unpinned, false)
     }
 
     pub(crate) fn has_stream_tx(&self, ssrc: Ssrc) -> bool {
@@ -598,7 +626,7 @@ impl Streams {
             }
 
             // Need to check RTX as well.
-            let has_rtx_rx = self.streams_rx.values().any(|s| s.rtx() == Some(ssrc));
+            let has_rtx_rx = self.rtx_rx_to_main.contains_key(&ssrc);
             if has_rtx_rx {
                 continue;
             }
@@ -733,15 +761,21 @@ impl Streams {
             self.next_sr_at.invalidate();
         }
         let prev_rx = self.streams_rx.len();
-        self.streams_rx.retain(|_, s| {
+        self.streams_rx.retain(|&ssrc, s| {
             let keep = s.mid() != mid;
             if !keep {
+                if let Some(rtx) = s.rtx()
+                    && self.rtx_rx_to_main.get(&rtx) == Some(&ssrc)
+                {
+                    self.rtx_rx_to_main.remove(&rtx);
+                }
                 self.pause_heap.free_slot(s.pause_slot());
             }
             keep
         });
         if self.streams_rx.len() != prev_rx {
             self.invalidate_rx_caches();
+            self.rx_ssrc_unpinned = true;
         }
         self.rx_lookup.retain(|_, v| v.mid != mid);
     }
@@ -786,16 +820,25 @@ impl Streams {
             // Unwrap is OK, see above.
             let to_change = self.streams_rx.remove(&ssrc_from).unwrap();
             let slot = to_change.pause_slot();
+            let rtx = to_change.rtx();
             self.pause_heap.update_ssrc(slot, ssrc_to);
 
             // Reinsert under new SSRC key.
             if let Some(replaced) = self.streams_rx.insert(ssrc_to, to_change) {
+                if let Some(replaced_rtx) = replaced.rtx() {
+                    self.remove_rtx_rx_index(replaced_rtx, ssrc_to);
+                }
                 self.pause_heap.free_slot(replaced.pause_slot());
+            }
+
+            if let Some(rtx) = rtx {
+                self.rtx_rx_to_main.insert(rtx, ssrc_to);
             }
 
             // Remove previous mappings for the SSRC
             self.rx_lookup
                 .retain(|k, l| *k != ssrc_from && l.main != ssrc_from);
+            self.rx_ssrc_unpinned = true;
         }
 
         did_change
@@ -805,23 +848,40 @@ impl Streams {
         // Remove the SSRC mapping
         self.rx_lookup.remove(&rtx_from);
 
-        let Some(to_change) = self
-            .streams_rx
-            .values_mut()
-            .find(|s| s.rtx() == Some(rtx_from))
-        else {
+        let Some(&main_ssrc) = self.rtx_rx_to_main.get(&rtx_from) else {
             // If there's no main stream associated with the RTX our job is done.
             return;
         };
 
+        let Some(to_change) = self.streams_rx.get_mut(&main_ssrc) else {
+            self.rtx_rx_to_main.remove(&rtx_from);
+            return;
+        };
+
+        if to_change.rtx() != Some(rtx_from) {
+            return;
+        }
+
         to_change.maybe_reset_rtx(rtx_to);
+        if rtx_from != rtx_to {
+            self.rtx_rx_to_main.remove(&rtx_from);
+            self.rtx_rx_to_main.insert(rtx_to, main_ssrc);
+            self.rx_ssrc_unpinned = true;
+        }
         self.invalidate_rx_caches();
     }
 
+    fn remove_rtx_rx_index(&mut self, rtx: Ssrc, main: Ssrc) {
+        if self.rtx_rx_to_main.get(&rtx) == Some(&main) {
+            self.rtx_rx_to_main.remove(&rtx);
+        }
+    }
+
     fn stream_rx_by_ssrc_or_rtx(&self, ssrc: Ssrc) -> Option<&StreamRx> {
-        self.streams_rx
-            .values()
-            .find(|s| s.ssrc() == ssrc || s.rtx() == Some(ssrc))
+        self.streams_rx.get(&ssrc).or_else(|| {
+            let main = self.rtx_rx_to_main.get(&ssrc)?;
+            self.streams_rx.get(main)
+        })
     }
 
     /// Whether any receive stream currently needs NACK reports (see [`StreamRx::nack_enabled`]).
@@ -1098,5 +1158,84 @@ impl fmt::Debug for RtpPacket {
             .field("nackable", &self.nackable)
             .field("timestamp", &self.timestamp)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_streams() -> Streams {
+        Streams::new(false, 1200, Duration::from_secs(1))
+    }
+
+    #[test]
+    fn rtx_index_tracks_rx_stream_lifecycle() {
+        let mut streams = test_streams();
+        let mid1 = Mid::from("0");
+        let mid2 = Mid::from("1");
+
+        // 1. Expect stream with RTX
+        streams.expect_stream_rx(10.into(), Some(11.into()), MidRid(mid1, None), false);
+        assert!(streams.has_stream_rx_or_rtx(10.into()));
+        assert!(streams.has_stream_rx_or_rtx(11.into()));
+        assert!(!streams.has_stream_rx_or_rtx(12.into()));
+        assert_eq!(
+            streams
+                .stream_rx_by_ssrc_or_rtx(11.into())
+                .map(|s| s.ssrc()),
+            Some(10.into())
+        );
+        assert!(!streams.take_rx_ssrc_unpinned());
+
+        // 2. Replacing RTX via expect_stream_rx unpins old RTX and indexes new RTX
+        streams.expect_stream_rx(10.into(), Some(12.into()), MidRid(mid1, None), false);
+        assert!(!streams.has_stream_rx_or_rtx(11.into()));
+        assert!(streams.has_stream_rx_or_rtx(12.into()));
+        assert!(streams.take_rx_ssrc_unpinned());
+        assert!(!streams.take_rx_ssrc_unpinned());
+
+        // 3. Changing RTX via change_stream_rx_rtx
+        streams.change_stream_rx_rtx(12.into(), 13.into());
+        assert!(!streams.has_stream_rx_or_rtx(12.into()));
+        assert!(streams.has_stream_rx_or_rtx(13.into()));
+        assert_eq!(
+            streams
+                .stream_rx_by_ssrc_or_rtx(13.into())
+                .map(|s| s.ssrc()),
+            Some(10.into())
+        );
+        assert!(streams.take_rx_ssrc_unpinned());
+
+        // 4. Changing main SSRC re-points RTX index and drops replaced stream's RTX
+        streams.expect_stream_rx(20.into(), Some(21.into()), MidRid(mid1, None), false);
+        assert!(streams.change_stream_rx_ssrc(10.into(), 20.into()));
+        assert!(!streams.has_stream_rx_or_rtx(10.into()));
+        assert!(!streams.has_stream_rx_or_rtx(21.into()));
+        assert!(streams.has_stream_rx_or_rtx(20.into()));
+        assert!(streams.has_stream_rx_or_rtx(13.into()));
+        assert_eq!(
+            streams
+                .stream_rx_by_ssrc_or_rtx(13.into())
+                .map(|s| s.ssrc()),
+            Some(20.into())
+        );
+        assert!(streams.take_rx_ssrc_unpinned());
+
+        // 5. Removing by SSRC removes both main and RTX
+        assert!(streams.remove_stream_rx(20.into()));
+        assert!(!streams.has_stream_rx_or_rtx(20.into()));
+        assert!(!streams.has_stream_rx_or_rtx(13.into()));
+        assert!(streams.take_rx_ssrc_unpinned());
+
+        // 6. Removing by mid removes both main and RTX
+        streams.expect_stream_rx(30.into(), Some(31.into()), MidRid(mid2, None), false);
+        streams.expect_stream_rx(40.into(), Some(41.into()), MidRid(mid1, None), false);
+        streams.remove_streams_by_mid(mid2);
+        assert!(!streams.has_stream_rx_or_rtx(30.into()));
+        assert!(!streams.has_stream_rx_or_rtx(31.into()));
+        assert!(streams.has_stream_rx_or_rtx(40.into()));
+        assert!(streams.has_stream_rx_or_rtx(41.into()));
+        assert!(streams.take_rx_ssrc_unpinned());
     }
 }

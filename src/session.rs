@@ -114,6 +114,9 @@ pub(crate) struct Session {
     twcc_media_ssrc: Option<Ssrc>,
     twcc_tx_register: TwccSendRegister,
     max_rx_seq_lookup: SeqNoHistory,
+    /// True after `max_rx_seq_lookup.trim` left every entry pinned above cap, so steady-state
+    /// packets skip re-scanning until a new SSRC is inserted or a receive SSRC is unpinned.
+    rx_seq_history_all_pinned: bool,
 
     bwe: Option<Bwe>,
     bwe_last_event: Option<(Bitrate, bool)>,
@@ -238,6 +241,7 @@ impl Session {
             twcc_media_ssrc: None,
             twcc_tx_register: TwccSendRegister::new(1000),
             max_rx_seq_lookup: SeqNoHistory::default(),
+            rx_seq_history_all_pinned: false,
             bwe,
             bwe_last_event: None,
             bwe_smoothing: config.bwe_smoothing,
@@ -593,8 +597,14 @@ impl Session {
 
         // A receive stream is borrowed while handle_rtp records receipts, so the history
         // is trimmed here, where it can see which SSRCs the streams still use.
-        self.max_rx_seq_lookup
-            .trim(|ssrc| self.streams.has_stream_rx_or_rtx(ssrc));
+        if self.streams.take_rx_ssrc_unpinned() {
+            self.rx_seq_history_all_pinned = false;
+        }
+        if !self.rx_seq_history_all_pinned {
+            self.max_rx_seq_lookup
+                .trim(|ssrc| self.streams.has_stream_rx_or_rtx(ssrc));
+            self.rx_seq_history_all_pinned = self.max_rx_seq_lookup.is_over_cap();
+        }
     }
 
     pub fn handle_rtcp_receive(&mut self, now: Instant, message: &[u8], wake: &mut Wake) {
@@ -838,7 +848,9 @@ impl Session {
 
         // Store largest seen seq_no for the SSRC. This is used in case we get SSRC changes
         // like A -> B -> A. When we go back to A, we must keep the ROC.
-        self.max_rx_seq_lookup.update(header.ssrc, seq_no);
+        if self.max_rx_seq_lookup.update(header.ssrc, seq_no) {
+            self.rx_seq_history_all_pinned = false;
+        }
 
         let Some(mut stream) = stream else {
             return;
@@ -883,7 +895,9 @@ impl Session {
             seq_no = stream.extend_seq(&header, false, max_seq_lookup);
 
             // header.ssrc is changed by un_rtx() above to be main SSRC.
-            self.max_rx_seq_lookup.update(header.ssrc, seq_no);
+            if self.max_rx_seq_lookup.update(header.ssrc, seq_no) {
+                self.rx_seq_history_all_pinned = false;
+            }
 
             // Update primary recovery state, but RTX arrival must not update primary jitter.
             let receipt = stream.update_register(now, &header, clock_rate, false, seq_no, true);
