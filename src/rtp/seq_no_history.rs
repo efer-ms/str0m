@@ -33,12 +33,14 @@ impl SeqNoHistory {
             .is_none_or(|e| e.window.accepts(seq_no))
     }
 
-    /// Records a receipt. Call [`Self::trim`] afterwards to keep the history bounded.
-    pub fn update(&mut self, ssrc: Ssrc, seq_no: SeqNo) {
+    /// Records a receipt and returns whether `ssrc` was newly inserted.
+    ///
+    /// Call [`Self::trim`] afterwards to keep the history bounded.
+    pub fn update(&mut self, ssrc: Ssrc, seq_no: SeqNo) -> bool {
         if let Some(entry) = self.entries.get_mut(&ssrc) {
             entry.window.update(seq_no);
             entry.used = true;
-            return;
+            return false;
         }
 
         self.entries.insert(
@@ -49,6 +51,11 @@ impl SeqNoHistory {
             },
         );
         self.order.push_back(ssrc);
+        true
+    }
+
+    pub fn is_over_cap(&self) -> bool {
+        self.entries.len() > MAX_SEQ_NO_HISTORY
     }
 
     /// Evicts entries until at most [`MAX_SEQ_NO_HISTORY`] remain.
@@ -79,7 +86,6 @@ impl SeqNoHistory {
                 pinned = 0;
             } else {
                 self.entries.remove(&ssrc);
-                pinned = 0;
             }
         }
     }
@@ -165,5 +171,37 @@ mod tests {
         for ssrc in 0..total as u32 {
             assert_eq!(max_seq(&history, ssrc), Some(u64::from(ssrc).into()));
         }
+    }
+
+    #[test]
+    fn update_reports_whether_ssrc_was_inserted() {
+        let mut history = SeqNoHistory::default();
+        assert!(history.update(1_u32.into(), 10_u64.into()));
+        assert!(!history.update(1_u32.into(), 11_u64.into()));
+        assert!(history.update(2_u32.into(), 20_u64.into()));
+    }
+
+    #[test]
+    fn trim_does_not_rescan_verified_pinned_entries_after_eviction() {
+        use std::cell::Cell;
+
+        let mut history = SeqNoHistory::default();
+        let pinned_count = MAX_SEQ_NO_HISTORY + 10;
+        for ssrc in 0..pinned_count as u32 {
+            history.update(ssrc.into(), u64::from(ssrc).into());
+        }
+        let unpinned: Ssrc = 99_999_u32.into();
+        history.update(unpinned, 1_u64.into());
+
+        let probes = Cell::new(0usize);
+        history.trim(|ssrc| {
+            probes.set(probes.get() + 1);
+            ssrc != unpinned
+        });
+
+        assert_eq!(history.len(), pinned_count);
+        assert_eq!(max_seq(&history, 99_999), None);
+        // Exactly one pass over the pinned entries plus the evicted entry (no second pass).
+        assert_eq!(probes.get(), pinned_count + 1);
     }
 }

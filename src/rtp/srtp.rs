@@ -270,9 +270,12 @@ impl SrtcpReplay {
 
     /// Records an authenticated packet.
     fn update(&mut self, ssrc: u32, srtcp_index: u32) {
-        self.history
-            .update(ssrc.into(), u64::from(srtcp_index).into());
-        self.history.trim(|_| false);
+        if self
+            .history
+            .update(ssrc.into(), u64::from(srtcp_index).into())
+        {
+            self.history.trim(|_| false);
+        }
     }
 }
 
