@@ -6,6 +6,7 @@ use dimpl::{CryptoError, CryptoOperation};
 use dimpl::crypto::{ActiveKeyExchange, NamedGroup, SupportedKxGroup};
 
 use crate::platform_crypto;
+use std::sync::OnceLock;
 
 /// platform_crypto::EcDHE key exchange implementation using CryptoKit.
 struct EcdhKeyExchange {
@@ -194,13 +195,31 @@ static KX_GROUP_P256: P256 = P256;
 static KX_GROUP_P384: P384 = P384;
 
 pub(super) fn kx_groups() -> &'static [&'static dyn SupportedKxGroup] {
-    if !platform_crypto::HybridKeyExchange::is_available() {
-        return CLASSICAL_KX_GROUPS;
-    }
-    ALL_KX_GROUPS
+    static AVAILABLE: OnceLock<Vec<&'static dyn SupportedKxGroup>> = OnceLock::new();
+    AVAILABLE.get_or_init(|| super::availability::filter(ALL_KX_GROUPS, check_exchange))
 }
 
-static CLASSICAL_KX_GROUPS: &[&dyn SupportedKxGroup] = &[&KX_GROUP_P384, &KX_GROUP_P256];
+fn check_exchange(group: &dyn SupportedKxGroup) -> Result<(), CryptoError> {
+    let alice = group.start_exchange(Buf::new())?;
+    let mut bob_public = Buf::new();
+    let mut bob_secret = Buf::new();
+    if group.name() == NamedGroup::X25519MLKEM768 {
+        group.complete_exchange(alice.pub_key(), &mut bob_public, &mut bob_secret)?;
+    } else {
+        let bob = group.start_exchange(Buf::new())?;
+        bob_public.extend_from_slice(bob.pub_key());
+        bob.complete(alice.pub_key(), &mut bob_secret)?;
+    }
+    let mut alice_secret = Buf::new();
+    alice.complete(&bob_public, &mut alice_secret)?;
+    if alice_secret.is_empty() || alice_secret.as_ref() != bob_secret.as_ref() {
+        return Err(CryptoError::OperationFailed(
+            CryptoOperation::CompleteKeyExchange,
+        ));
+    }
+    Ok(())
+}
+
 static ALL_KX_GROUPS: &[&dyn SupportedKxGroup] =
     &[&KX_GROUP_X25519_MLKEM768, &KX_GROUP_P384, &KX_GROUP_P256];
 
@@ -242,6 +261,9 @@ mod tests {
 
     #[test]
     fn advertised_groups_complete_exchanges() {
+        let names: Vec<_> = kx_groups().iter().map(|group| group.name()).collect();
+        assert!(names.contains(&NamedGroup::Secp384r1));
+        assert!(names.contains(&NamedGroup::Secp256r1));
         for group in super::super::default_provider().kx_groups {
             let client = group.start_exchange(Buf::new()).unwrap();
             let mut server_share = Buf::new();

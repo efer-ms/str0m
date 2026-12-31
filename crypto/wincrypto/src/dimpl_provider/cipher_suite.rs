@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::ptr::{addr_of, write_volatile};
+use std::sync::OnceLock;
 
 use dimpl::crypto::SupportedDtls12CipherSuite;
 use dimpl::crypto::SupportedDtls13CipherSuite;
@@ -23,6 +24,63 @@ use windows::core::Owned;
 use crate::WinCryptoError;
 
 const AES_GCM_TAG_LEN: usize = 16;
+
+pub(super) fn cipher_suites() -> &'static [&'static dyn SupportedDtls12CipherSuite] {
+    static AVAILABLE: OnceLock<Vec<&'static dyn SupportedDtls12CipherSuite>> = OnceLock::new();
+    AVAILABLE.get_or_init(|| filter_suites(ALL_CIPHER_SUITES, check_dtls12_suite))
+}
+
+fn filter_suites<T: ?Sized>(
+    suites: &[&'static T],
+    mut check: impl FnMut(&'static T) -> Result<(), CryptoError>,
+) -> Vec<&'static T> {
+    suites
+        .iter()
+        .copied()
+        .filter(|suite| check(suite).is_ok())
+        .collect()
+}
+
+fn check_dtls12_suite(suite: &dyn SupportedDtls12CipherSuite) -> Result<(), CryptoError> {
+    check_hash(suite.hash_algorithm())?;
+    let key = vec![0; suite.key_lengths().1];
+    check_aead(suite.create_cipher(&key)?)
+}
+
+fn check_hash(algorithm: HashAlgorithm) -> Result<(), CryptoError> {
+    use dimpl::crypto::HmacProvider;
+
+    super::hash::check_hash(algorithm)
+        .map_err(|_| CryptoError::OperationFailed(CryptoOperation::ComputeHmac))?;
+    super::hmac::HMAC_PROVIDER.hmac(algorithm, b"key", b"probe", &mut [0; 64])?;
+    Ok(())
+}
+
+fn check_aead(mut cipher: Box<dyn Cipher>) -> Result<(), CryptoError> {
+    let mut buf = Buf::new();
+    buf.extend_from_slice(b"probe");
+    cipher.encrypt(&mut buf, Aad([0; 13].into()), Nonce([0; 12]))?;
+    let mut bytes = buf.as_ref().to_vec();
+    let mut plaintext = TmpBuf::new(&mut bytes);
+    cipher.decrypt(&mut plaintext, Aad([0; 13].into()), Nonce([0; 12]))?;
+    if plaintext.as_ref() != b"probe" {
+        return Err(CryptoError::OperationFailed(CryptoOperation::Decrypt));
+    }
+    Ok(())
+}
+
+pub(super) fn dtls13_cipher_suites() -> &'static [&'static dyn SupportedDtls13CipherSuite] {
+    static AVAILABLE: OnceLock<Vec<&'static dyn SupportedDtls13CipherSuite>> = OnceLock::new();
+    AVAILABLE.get_or_init(|| filter_suites(ALL_DTLS13_CIPHER_SUITES, check_dtls13_suite))
+}
+
+fn check_dtls13_suite(suite: &dyn SupportedDtls13CipherSuite) -> Result<(), CryptoError> {
+    check_hash(suite.hash_algorithm())?;
+    let key = vec![0; suite.key_len()];
+    check_aead(suite.create_cipher(&key)?)?;
+    try_aes_ecb_encrypt(&key, &[0; 16])?;
+    Ok(())
+}
 
 /// AES-GCM cipher implementation using Windows CNG.
 struct AesGcm {
@@ -235,7 +293,7 @@ static AES_128_GCM_SHA256: Aes128GcmSha256 = Aes128GcmSha256;
 static AES_256_GCM_SHA384: Aes256GcmSha384 = Aes256GcmSha384;
 
 pub(super) static ALL_CIPHER_SUITES: &[&dyn SupportedDtls12CipherSuite] =
-    &[&AES_128_GCM_SHA256, &AES_256_GCM_SHA384];
+    &[&AES_256_GCM_SHA384, &AES_128_GCM_SHA256];
 
 // DTLS 1.3 cipher suites
 
@@ -311,7 +369,7 @@ static TLS13_AES_128_GCM_SHA256: Tls13Aes128GcmSha256 = Tls13Aes128GcmSha256;
 static TLS13_AES_256_GCM_SHA384: Tls13Aes256GcmSha384 = Tls13Aes256GcmSha384;
 
 pub(super) static ALL_DTLS13_CIPHER_SUITES: &[&dyn SupportedDtls13CipherSuite] =
-    &[&TLS13_AES_128_GCM_SHA256, &TLS13_AES_256_GCM_SHA384];
+    &[&TLS13_AES_256_GCM_SHA384, &TLS13_AES_128_GCM_SHA256];
 
 /// Key bytes wrapper that volatile-zeroes its contents on drop.
 struct ZeroizingKey(Vec<u8>);
@@ -376,6 +434,10 @@ thread_local! {
 }
 
 fn aes_ecb_encrypt(key: &[u8], input: &[u8; 16]) -> [u8; 16] {
+    try_aes_ecb_encrypt(key, input).expect("AES-ECB record number encryption")
+}
+
+fn try_aes_ecb_encrypt(key: &[u8], input: &[u8; 16]) -> Result<[u8; 16], CryptoError> {
     AES_ECB_KEY_CACHE.with(|cache_cell| {
         let mut cache = cache_cell.borrow_mut();
 
@@ -406,7 +468,7 @@ fn aes_ecb_encrypt(key: &[u8], input: &[u8; 16]) -> [u8; 16] {
                 key,
                 0,
             ))
-            .expect("AES-ECB key creation");
+            .map_err(|_| CryptoError::OperationFailed(CryptoOperation::CreateCipher))?;
             key_handle
         };
 
@@ -422,10 +484,13 @@ fn aes_ecb_encrypt(key: &[u8], input: &[u8; 16]) -> [u8; 16] {
     })
 }
 
-fn do_aes_ecb_encrypt(key_handle: BCRYPT_KEY_HANDLE, input: &[u8; 16]) -> [u8; 16] {
+fn do_aes_ecb_encrypt(
+    key_handle: BCRYPT_KEY_HANDLE,
+    input: &[u8; 16],
+) -> Result<[u8; 16], CryptoError> {
     let mut output = [0u8; 16];
+    let mut count = 0u32;
     unsafe {
-        let mut count = 0u32;
         WinCryptoError::from_ntstatus(BCryptEncrypt(
             key_handle,
             Some(input),
@@ -435,9 +500,138 @@ fn do_aes_ecb_encrypt(key_handle: BCRYPT_KEY_HANDLE, input: &[u8; 16]) -> [u8; 1
             &mut count,
             BCRYPT_FLAGS(0),
         ))
-        .expect("AES-ECB encrypt");
+        .map_err(|_| CryptoError::OperationFailed(CryptoOperation::Encrypt))?;
     }
-    let mut result = [0u8; 16];
-    result.copy_from_slice(&output);
-    result
+    if count != 16 {
+        return Err(CryptoError::OperationFailed(CryptoOperation::Encrypt));
+    }
+    Ok(output)
+}
+
+#[cfg(test)]
+mod availability_tests {
+    use super::*;
+
+    #[test]
+    fn unavailable_dtls12_suites_are_removed_without_reordering() {
+        let suites = filter_suites(ALL_CIPHER_SUITES, |_| Ok(()));
+        let names: Vec<_> = suites.iter().map(|suite| suite.suite()).collect();
+        assert_eq!(
+            names,
+            [
+                Dtls12CipherSuite::ECDHE_ECDSA_AES256_GCM_SHA384,
+                Dtls12CipherSuite::ECDHE_ECDSA_AES128_GCM_SHA256,
+            ]
+        );
+        for unavailable in ALL_CIPHER_SUITES {
+            let mut checked = Vec::new();
+            let suites = filter_suites(ALL_CIPHER_SUITES, |suite| {
+                checked.push(suite.suite());
+                if suite.suite() == unavailable.suite() {
+                    return Err(CryptoError::OperationFailed(CryptoOperation::Encrypt));
+                }
+                Ok(())
+            });
+            let expected: Vec<_> = names
+                .iter()
+                .copied()
+                .filter(|name| *name != unavailable.suite())
+                .collect();
+            assert_eq!(
+                suites.iter().map(|suite| suite.suite()).collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(checked, names);
+        }
+        assert!(
+            filter_suites(ALL_CIPHER_SUITES, |_| Err(CryptoError::OperationFailed(
+                CryptoOperation::Encrypt
+            )))
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn unavailable_dtls13_suites_are_removed_without_reordering() {
+        let suites = filter_suites(ALL_DTLS13_CIPHER_SUITES, |_| Ok(()));
+        let names: Vec<_> = suites.iter().map(|suite| suite.suite()).collect();
+        assert_eq!(
+            names,
+            [
+                Dtls13CipherSuite::AES_256_GCM_SHA384,
+                Dtls13CipherSuite::AES_128_GCM_SHA256,
+            ]
+        );
+        for unavailable in ALL_DTLS13_CIPHER_SUITES {
+            let mut checked = Vec::new();
+            let suites = filter_suites(ALL_DTLS13_CIPHER_SUITES, |suite| {
+                checked.push(suite.suite());
+                if suite.suite() == unavailable.suite() {
+                    return Err(CryptoError::OperationFailed(CryptoOperation::Encrypt));
+                }
+                Ok(())
+            });
+            let expected: Vec<_> = names
+                .iter()
+                .copied()
+                .filter(|name| *name != unavailable.suite())
+                .collect();
+            assert_eq!(
+                suites.iter().map(|suite| suite.suite()).collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(checked, names);
+        }
+        assert!(
+            filter_suites(ALL_DTLS13_CIPHER_SUITES, |_| Err(
+                CryptoError::OperationFailed(CryptoOperation::Encrypt)
+            ))
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn cached_suites_support_runtime_operations() {
+        let expected: Vec<_> = filter_suites(ALL_CIPHER_SUITES, check_dtls12_suite)
+            .iter()
+            .map(|suite| suite.suite())
+            .collect();
+        assert_eq!(
+            cipher_suites()
+                .iter()
+                .map(|suite| suite.suite())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        let expected: Vec<_> = filter_suites(ALL_DTLS13_CIPHER_SUITES, check_dtls13_suite)
+            .iter()
+            .map(|suite| suite.suite())
+            .collect();
+        assert_eq!(
+            dtls13_cipher_suites()
+                .iter()
+                .map(|suite| suite.suite())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert!(std::ptr::eq(cipher_suites(), cipher_suites()));
+        assert!(std::ptr::eq(dtls13_cipher_suites(), dtls13_cipher_suites()));
+        for suite in cipher_suites() {
+            check_dtls12_suite(*suite).unwrap();
+        }
+        for suite in dtls13_cipher_suites() {
+            check_dtls13_suite(*suite).unwrap();
+        }
+    }
+
+    #[test]
+    fn record_number_probe_is_fallible_and_matches_aes_vector() {
+        assert!(try_aes_ecb_encrypt(&[0; 15], &[0; 16]).is_err());
+        let expected = [
+            0x66, 0xe9, 0x4b, 0xd4, 0xef, 0x8a, 0x2c, 0x3b, 0x88, 0x4c, 0xfa, 0x59, 0xca, 0x34,
+            0x2b, 0x2e,
+        ];
+        assert_eq!(try_aes_ecb_encrypt(&[0; 16], &[0; 16]).unwrap(), expected);
+        assert_eq!(aes_ecb_encrypt(&[0; 16], &[0; 16]), expected);
+    }
 }

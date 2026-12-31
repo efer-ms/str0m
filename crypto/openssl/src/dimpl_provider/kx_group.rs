@@ -8,6 +8,7 @@ use openssl::bn::BigNumContext;
 use openssl::ec::{EcGroup, EcKey, EcPoint, PointConversionForm};
 use openssl::nid::Nid;
 use openssl::pkey::PKey;
+use std::sync::OnceLock;
 
 /// Map a `NamedGroup` to the corresponding OpenSSL `Nid`.
 fn nid_for_group(group: NamedGroup) -> Result<Nid, CryptoError> {
@@ -156,7 +157,7 @@ static ALL_KX_GROUPS: &[&dyn SupportedKxGroup] = &[
     &KX_GROUP_P256,
 ];
 
-#[cfg(ossl300)]
+#[cfg(all(test, ossl300))]
 pub(super) fn key_type_available(name: &std::ffi::CStr) -> bool {
     openssl::init();
     // Null context and property query use the same provider settings as the exchange.
@@ -177,17 +178,42 @@ pub(super) fn key_type_available(name: &std::ffi::CStr) -> bool {
 }
 
 pub(super) fn kx_groups() -> &'static [&'static dyn SupportedKxGroup] {
-    #[cfg(ossl300)]
-    {
-        if !key_type_available(c"X25519") {
-            static EC_GROUPS: &[&dyn SupportedKxGroup] = &[&KX_GROUP_P384, &KX_GROUP_P256];
-            return EC_GROUPS;
-        }
-        if !super::x25519_mlkem768::is_available() {
-            return &ALL_KX_GROUPS[1..];
-        }
+    static AVAILABLE: OnceLock<Vec<&'static dyn SupportedKxGroup>> = OnceLock::new();
+    AVAILABLE.get_or_init(|| {
+        ALL_KX_GROUPS
+            .iter()
+            .copied()
+            .filter(|group| {
+                #[cfg(ossl300)]
+                if group.name() == NamedGroup::X25519MLKEM768 {
+                    return super::x25519_mlkem768::is_available();
+                }
+                match check_exchange(*group) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        tracing::debug!(group = ?group.name(), %error, "OpenSSL key exchange unavailable");
+                        false
+                    }
+                }
+            })
+            .collect()
+    })
+}
+
+fn check_exchange(group: &dyn SupportedKxGroup) -> Result<(), CryptoError> {
+    let alice = group.start_exchange(Buf::new())?;
+    let bob = group.start_exchange(Buf::new())?;
+    let bob_public = bob.pub_key().to_vec();
+    let mut bob_secret = Buf::new();
+    bob.complete(alice.pub_key(), &mut bob_secret)?;
+    let mut alice_secret = Buf::new();
+    alice.complete(&bob_public, &mut alice_secret)?;
+    if alice_secret.is_empty() || alice_secret.as_ref() != bob_secret.as_ref() {
+        return Err(CryptoError::OperationFailed(
+            CryptoOperation::CompleteKeyExchange,
+        ));
     }
-    ALL_KX_GROUPS
+    Ok(())
 }
 
 #[cfg(test)]

@@ -39,6 +39,15 @@ exclude the hybrid group on older OS versions; older Swift toolchains compile
 only the classical implementation. Minimum deployment targets are unchanged.
 Classical fallback prefers P384 over P256.
 
+The dimpl backend advertises only cipher suites, key-exchange groups, and SRTP
+profiles that pass runtime operational checks. Cipher suites prefer AES-256 over
+AES-128; checks include hashes, HMAC, AEAD encryption/decryption, and DTLS 1.3
+record-number protection. Key exchanges must complete successfully. SRTP profiles
+require AES-ECB key derivation plus AES-GCM or AES-CTR/HMAC-SHA1 as appropriate.
+Availability is cached once per process, without retaining probe keys or secrets.
+DTLS creation fails if no SRTP profile is available. Signature advertisements are
+unchanged.
+
 The bridge borrows input buffers directly, including fragmented HMAC messages
 and SRTP associated data. AES-GCM ciphers retain their CryptoKit key between
 packets. DTLS writes results back into its existing buffers after successful

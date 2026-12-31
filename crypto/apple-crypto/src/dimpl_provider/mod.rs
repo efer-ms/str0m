@@ -5,11 +5,13 @@
 
 #![allow(unsafe_code)]
 
+mod availability;
 mod cipher_suite;
 mod hash;
 mod hmac;
 mod kx_group;
 mod sign;
+pub(crate) mod srtp;
 
 use dimpl::crypto::{CryptoProvider, SecureRandom};
 
@@ -18,8 +20,8 @@ use crate::platform_crypto;
 /// Get the Apple CryptoKit based crypto provider for dimpl.
 pub fn default_provider() -> CryptoProvider {
     CryptoProvider {
-        cipher_suites: cipher_suite::ALL_CIPHER_SUITES,
-        dtls13_cipher_suites: cipher_suite::ALL_DTLS13_CIPHER_SUITES,
+        cipher_suites: cipher_suite::cipher_suites(),
+        dtls13_cipher_suites: cipher_suite::dtls13_cipher_suites(),
         kx_groups: kx_group::kx_groups(),
         signature_verification: &sign::SIGNATURE_VERIFIER,
         key_provider: &sign::KEY_PROVIDER,

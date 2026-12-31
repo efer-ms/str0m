@@ -10,6 +10,7 @@ mod hash;
 mod hmac;
 mod kx_group;
 pub(crate) mod sign;
+pub(crate) mod srtp;
 mod x25519;
 mod x25519_mlkem768;
 
@@ -21,8 +22,8 @@ use crate::WinCryptoError;
 /// Get the Windows CNG based crypto provider for dimpl.
 pub fn default_provider() -> CryptoProvider {
     CryptoProvider {
-        cipher_suites: cipher_suite::ALL_CIPHER_SUITES,
-        dtls13_cipher_suites: cipher_suite::ALL_DTLS13_CIPHER_SUITES,
+        cipher_suites: cipher_suite::cipher_suites(),
+        dtls13_cipher_suites: cipher_suite::dtls13_cipher_suites(),
         kx_groups: kx_group::kx_groups(),
         signature_verification: &sign::SIGNATURE_VERIFIER,
         key_provider: &sign::KEY_PROVIDER,

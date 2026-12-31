@@ -37,13 +37,22 @@ X25519 and ML-KEM-768. OpenSSL 3.5+ supplies ML-KEM natively; earlier versions
 require a provider such as SymCrypt (for example, on Azure Linux 3 with OpenSSL
 3.3). The backend checks a complete hybrid exchange before advertising the group,
 including key generation, public-key export/import, and encapsulation/decapsulation.
-The capability result (success or failure) is cached once per process using a
-thread-safe initialization. Configure providers and default properties before
-creating the first DTLS instance; later configuration changes do not refresh this
-cache. Only the capability result is cached, never keys or shared secrets.
+The dimpl backend also checks complete classical key exchanges and filters its
+DTLS 1.2 and 1.3 cipher suites by runtime availability. Cipher checks cover AEAD
+encryption/decryption, the suite's hash and HMAC, and DTLS 1.3 record-number
+protection. Unavailable algorithms are omitted, preserving preference order and
+the `fips140` restrictions. These checks do not change the native OpenSSL backend
+or dimpl's signature-algorithm advertisements.
+SRTP profile offers are also filtered by runtime availability: AES-ECB key
+derivation is required for every profile, along with AES-GCM or AES-CTR and
+HMAC-SHA1 as appropriate. DTLS creation fails if no SRTP profile is available.
+Capability results are cached once per process using thread-safe initialization.
+Configure providers and default properties before creating the first DTLS
+instance; later configuration changes do not refresh these caches. Only capability
+results are cached, never keys or shared secrets.
 If these operations are unavailable (for example, in a `no-ml-kem` build), or when
 built against OpenSSL older than 3.0, the backend offers only classical groups.
-Classical groups also remain available for older peers and DTLS 1.2.
+Available classical groups remain offered for older peers and DTLS 1.2.
 
 To use the system SymCrypt provider, build with `openssl-dimpl` without `vendored`,
 link against the system OpenSSL, and ensure the provider is activated through the
@@ -51,7 +60,7 @@ OpenSSL configuration loaded by the application. The presence of an algorithm in
 `openssl list -kem-algorithms` alone does not establish that all required operations
 work in the application's provider configuration.
 ChaCha20 cipher suites are omitted when the system OpenSSL is built without
-ChaCha20 support, as on Azure Linux 3; AES-GCM suites remain available.
+ChaCha20 support, as on Azure Linux 3; available AES-GCM suites remain offered.
 
 **FIPS note:** X25519MLKEM768 is also enabled with `fips140`. Although ML-KEM is
 standardized in FIPS 203, its X25519 component is not a FIPS-approved key exchange,

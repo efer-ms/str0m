@@ -19,15 +19,11 @@ use zeroize::Zeroizing;
 use super::x25519::KX_GROUP_X25519;
 use crate::WinCryptoError;
 
-pub(super) fn mlkem_available() -> bool {
-    KEM_API.is_some() && generate_key().is_ok()
-}
-
 static KEM_API: LazyLock<Option<KemApi>> = LazyLock::new(|| {
     // SAFETY: bcrypt.dll is kept loaded by our static BCrypt imports. The named
     // exports have the signatures documented by the BCrypt KEM API.
     unsafe {
-        let module = GetModuleHandleW(w!("bcrypt.dll")).expect("statically imported bcrypt.dll");
+        let module = GetModuleHandleW(w!("bcrypt.dll")).ok()?;
         let encapsulate = GetProcAddress(module, s!("BCryptEncapsulate"))?;
         let decapsulate = GetProcAddress(module, s!("BCryptDecapsulate"))?;
         Some(KemApi {
@@ -215,9 +211,9 @@ fn decode_encapsulation_blob(blob: &[u8]) -> Result<[u8; ENCAPSULATION_KEY_LEN],
             CryptoOperation::ComputePublicKey,
         ));
     }
-    Ok(blob[BLOB_HEADER_LEN + PARAMETER_SET_768.len()..]
+    blob[BLOB_HEADER_LEN + PARAMETER_SET_768.len()..]
         .try_into()
-        .expect("validated ML-KEM encapsulation key size"))
+        .map_err(|_| CryptoError::OperationFailed(CryptoOperation::ComputePublicKey))
 }
 
 fn import_encapsulation_key(peer: &[u8]) -> Result<Owned<BCRYPT_KEY_HANDLE>, CryptoError> {

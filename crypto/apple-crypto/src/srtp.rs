@@ -6,6 +6,49 @@ use str0m_proto::crypto::{SupportedAeadAes256Gcm, SupportedAes128CmSha1_80};
 
 use crate::platform_crypto;
 
+pub(crate) fn check_profile(profile: dimpl::crypto::SrtpProfile) -> Result<(), dimpl::CryptoError> {
+    use dimpl::crypto::SrtpProfile;
+    use dimpl::{CryptoError, CryptoOperation};
+
+    let key_len = match profile {
+        SrtpProfile::AES128_CM_SHA1_80 | SrtpProfile::AEAD_AES_128_GCM => 16,
+        SrtpProfile::AEAD_AES_256_GCM => 32,
+        _ => return Err(CryptoError::OperationFailed(CryptoOperation::CreateCipher)),
+    };
+    let key = vec![0; key_len];
+    platform_crypto::aes_ecb_round(&key, &[0; 16], &mut [0; 16])
+        .map_err(|_| CryptoError::OperationFailed(CryptoOperation::Encrypt))?;
+    if profile == SrtpProfile::AES128_CM_SHA1_80 {
+        let mut cipher = AppleCryptoAes128CmSha1_80Cipher { key: [0; 16] };
+        let mut ciphertext = [0; 16];
+        let mut plaintext = [0; 16];
+        cipher
+            .encrypt(&[0; 16], &[0x42; 16], &mut ciphertext)
+            .map_err(|_| CryptoError::OperationFailed(CryptoOperation::Encrypt))?;
+        cipher
+            .decrypt(&[0; 16], &ciphertext, &mut plaintext)
+            .map_err(|_| CryptoError::OperationFailed(CryptoOperation::Decrypt))?;
+        if plaintext != [0x42; 16] {
+            return Err(CryptoError::OperationFailed(CryptoOperation::Decrypt));
+        }
+        platform_crypto::hmac_into::<20>(&key, &[b"probe"], &mut [0; 20])
+            .map_err(|_| CryptoError::OperationFailed(CryptoOperation::ComputeHmac))?;
+        return Ok(());
+    }
+    let cipher = platform_crypto::AesGcm::new(&key)
+        .map_err(|_| CryptoError::OperationFailed(CryptoOperation::CreateCipher))?;
+    let mut ciphertext = [0; 32];
+    aes_gcm_encrypt(&cipher, &[0; 12], &[0x42; 16], &[0; 12], &mut ciphertext)
+        .map_err(|_| CryptoError::OperationFailed(CryptoOperation::Encrypt))?;
+    let mut plaintext = [0; 16];
+    let len = aes_gcm_decrypt(&cipher, &[0; 12], &[&[0; 12]], &ciphertext, &mut plaintext)
+        .map_err(|_| CryptoError::OperationFailed(CryptoOperation::Decrypt))?;
+    if len != 16 || plaintext != [0x42; 16] {
+        return Err(CryptoError::OperationFailed(CryptoOperation::Decrypt));
+    }
+    Ok(())
+}
+
 // AES-128-CM-SHA1-80 Cipher (CTR mode)
 
 struct AppleCryptoAes128CmSha1_80Cipher {
