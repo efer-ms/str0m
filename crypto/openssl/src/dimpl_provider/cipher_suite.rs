@@ -8,8 +8,104 @@ use dimpl::{CryptoError, CryptoOperation};
 
 use openssl::cipher::CipherRef;
 use openssl::cipher_ctx::CipherCtx;
+use std::sync::OnceLock;
 
 const AES_GCM_TAG_LEN: usize = 16;
+
+pub(super) fn cipher_suites() -> &'static [&'static dyn SupportedDtls12CipherSuite] {
+    static AVAILABLE: OnceLock<Vec<&'static dyn SupportedDtls12CipherSuite>> = OnceLock::new();
+    AVAILABLE.get_or_init(|| {
+        ALL_CIPHER_SUITES
+            .iter()
+            .copied()
+            .filter(|suite| {
+                let result = (|| {
+                    check_hash(suite.hash_algorithm())?;
+                    let key = vec![0; suite.key_lengths().1];
+                    check_aead(suite.create_cipher(&key)?)
+                })();
+                match result {
+                    Ok(()) => true,
+                    Err(error) => {
+                        tracing::debug!(suite = ?suite.suite(), %error, "OpenSSL DTLS 1.2 suite unavailable");
+                        false
+                    }
+                }
+            })
+            .collect()
+    })
+}
+
+fn check_hash(algorithm: HashAlgorithm) -> Result<(), CryptoError> {
+    use dimpl::crypto::HmacProvider;
+    use openssl::hash::{MessageDigest, hash};
+
+    let digest = match algorithm {
+        HashAlgorithm::SHA256 => MessageDigest::sha256(),
+        HashAlgorithm::SHA384 => MessageDigest::sha384(),
+        _ => return Err(CryptoError::UnsupportedHmacHash(algorithm)),
+    };
+    hash(digest, b"probe")
+        .map_err(|_| CryptoError::OperationFailed(CryptoOperation::ComputeHmac))?;
+    super::hmac::HMAC_PROVIDER.hmac(algorithm, b"key", b"probe", &mut [0; 64])?;
+    Ok(())
+}
+
+fn check_aead(mut cipher: Box<dyn Cipher>) -> Result<(), CryptoError> {
+    let mut buf = Buf::new();
+    buf.extend_from_slice(b"probe");
+    let aad = Aad([0; 13].into());
+    let nonce = Nonce([0; 12]);
+    cipher.encrypt(&mut buf, aad, nonce)?;
+    let mut bytes = buf.as_ref().to_vec();
+    let mut plaintext = TmpBuf::new(&mut bytes);
+    cipher.decrypt(&mut plaintext, Aad([0; 13].into()), Nonce([0; 12]))?;
+    if plaintext.as_ref() != b"probe" {
+        return Err(CryptoError::OperationFailed(CryptoOperation::Decrypt));
+    }
+    Ok(())
+}
+
+pub(super) fn dtls13_cipher_suites() -> &'static [&'static dyn SupportedDtls13CipherSuite] {
+    static AVAILABLE: OnceLock<Vec<&'static dyn SupportedDtls13CipherSuite>> = OnceLock::new();
+    AVAILABLE.get_or_init(|| {
+        ALL_DTLS13_CIPHER_SUITES
+            .iter()
+            .copied()
+            .filter(|suite| {
+                let result = (|| {
+                    check_hash(suite.hash_algorithm())?;
+                    let key = vec![0; suite.key_len()];
+                    check_aead(suite.create_cipher(&key)?)?;
+                    check_record_number_cipher(suite.suite(), &key)
+                })();
+                match result {
+                    Ok(()) => true,
+                    Err(error) => {
+                        tracing::debug!(suite = ?suite.suite(), %error, "OpenSSL DTLS 1.3 suite unavailable");
+                        false
+                    }
+                }
+            })
+            .collect()
+    })
+}
+
+fn check_record_number_cipher(suite: Dtls13CipherSuite, key: &[u8]) -> Result<(), CryptoError> {
+    let result = match suite {
+        Dtls13CipherSuite::AES_128_GCM_SHA256 | Dtls13CipherSuite::AES_256_GCM_SHA384 => {
+            try_aes_ecb_encrypt(key, &[0; 16])
+        }
+        #[cfg(not(any(feature = "fips140", osslconf = "OPENSSL_NO_CHACHA")))]
+        Dtls13CipherSuite::CHACHA20_POLY1305_SHA256 => {
+            super::chacha20::try_encrypt_sn(key, &[0; 16])
+        }
+        _ => return Err(CryptoError::OperationFailed(CryptoOperation::Encrypt)),
+    };
+    result
+        .map(|_| ())
+        .map_err(|_| CryptoError::OperationFailed(CryptoOperation::Encrypt))
+}
 
 // ============================================================================
 // Shared AEAD helpers
@@ -254,7 +350,7 @@ static AES_256_GCM_SHA384: Aes256GcmSha384 = Aes256GcmSha384;
 
 /// All supported DTLS 1.2 cipher suites.
 pub(super) static ALL_CIPHER_SUITES: &[&dyn SupportedDtls12CipherSuite] =
-    &[&AES_128_GCM_SHA256, &AES_256_GCM_SHA384];
+    &[&AES_256_GCM_SHA384, &AES_128_GCM_SHA256];
 
 /// TLS_AES_128_GCM_SHA256 cipher suite (TLS 1.3 / DTLS 1.3).
 #[derive(Debug)]
@@ -330,32 +426,34 @@ static TLS13_AES_256_GCM_SHA384: Tls13Aes256GcmSha384 = Tls13Aes256GcmSha384;
 
 /// All supported DTLS 1.3 cipher suites.
 pub(super) static ALL_DTLS13_CIPHER_SUITES: &[&dyn SupportedDtls13CipherSuite] = &[
-    &TLS13_AES_128_GCM_SHA256,
     &TLS13_AES_256_GCM_SHA384,
+    &TLS13_AES_128_GCM_SHA256,
     #[cfg(not(any(feature = "fips140", osslconf = "OPENSSL_NO_CHACHA")))]
     &super::chacha20::TLS13_CHACHA20_POLY1305_SHA256,
 ];
 
 /// AES-ECB single block encryption for record number protection.
 fn aes_ecb_encrypt(key: &[u8], input: &[u8; 16]) -> [u8; 16] {
+    try_aes_ecb_encrypt(key, input).expect("AES-ECB encryption")
+}
+
+fn try_aes_ecb_encrypt(
+    key: &[u8],
+    input: &[u8; 16],
+) -> Result<[u8; 16], openssl::error::ErrorStack> {
     let cipher = match key.len() {
         16 => openssl::cipher::Cipher::aes_128_ecb(),
         32 => openssl::cipher::Cipher::aes_256_ecb(),
         n => panic!("aes_ecb_encrypt: invalid AES key length {n} (expected 16 or 32)"),
     };
 
-    let mut ctx = CipherCtx::new().expect("CipherCtx::new");
-    ctx.encrypt_init(Some(cipher), Some(key), None)
-        .expect("encrypt_init");
+    let mut ctx = CipherCtx::new()?;
+    ctx.encrypt_init(Some(cipher), Some(key), None)?;
     ctx.set_padding(false);
 
     let mut output = [0u8; 32]; // Extra space for block cipher
-    let count = ctx
-        .cipher_update(input, Some(&mut output))
-        .expect("cipher_update");
-    let final_count = ctx
-        .cipher_final(&mut output[count..])
-        .expect("cipher_final");
+    let count = ctx.cipher_update(input, Some(&mut output))?;
+    let final_count = ctx.cipher_final(&mut output[count..])?;
     debug_assert_eq!(
         count + final_count,
         16,
@@ -364,7 +462,7 @@ fn aes_ecb_encrypt(key: &[u8], input: &[u8; 16]) -> [u8; 16] {
 
     let mut result = [0u8; 16];
     result.copy_from_slice(&output[..16]);
-    result
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -373,6 +471,25 @@ mod tests {
     use dimpl::crypto::Cipher;
 
     use crate::dimpl_provider::test_utils::hex_to_vec as hex;
+
+    #[test]
+    fn advertised_suites_support_all_required_operations() {
+        assert_eq!(cipher_suites().len(), ALL_CIPHER_SUITES.len());
+        assert_eq!(dtls13_cipher_suites().len(), ALL_DTLS13_CIPHER_SUITES.len());
+        for suite in cipher_suites() {
+            check_hash(suite.hash_algorithm()).unwrap();
+            let key = vec![0; suite.key_lengths().1];
+            check_aead(suite.create_cipher(&key).unwrap()).unwrap();
+        }
+        for suite in dtls13_cipher_suites() {
+            check_hash(suite.hash_algorithm()).unwrap();
+            let key = vec![0; suite.key_len()];
+            check_aead(suite.create_cipher(&key).unwrap()).unwrap();
+            let first = suite.encrypt_sn(&key, &[0; 16]);
+            let second = suite.encrypt_sn(&key, &[1; 16]);
+            assert_ne!(first, second);
+        }
+    }
 
     #[test]
     fn aes128_gcm_encrypt_decrypt_roundtrip() {

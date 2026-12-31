@@ -194,10 +194,14 @@ unsafe impl<const N: usize> Sync for Hash<N> {}
 
 impl<const N: usize> Hash<N> {
     pub(crate) fn new() -> Self {
+        Self::try_new().expect("CryptoKit hash allocation failed")
+    }
+
+    pub(crate) fn try_new() -> Result<Self, Error> {
         assert!(matches!(N, 32 | 48));
         // SAFETY: Supported size; the bridge returns a retained object owned by this handle.
         let context = unsafe { str0m_cryptokit_hash_new(N) };
-        Self(NonNull::new(context).expect("CryptoKit hash allocation failed"))
+        Ok(Self(NonNull::new(context).ok_or(Error::OperationFailed)?))
     }
 
     pub(crate) fn update(&mut self, data: &[u8]) {

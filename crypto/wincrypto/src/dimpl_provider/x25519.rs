@@ -222,8 +222,14 @@ fn export_x25519_public_key(key_handle: BCRYPT_KEY_HANDLE) -> Result<Vec<u8>, St
         // BCRYPT_ECCKEY_BLOB: dwMagic(4) + cbKey(4) then X[cbKey] + Y[cbKey]
         // For Curve25519 cbKey=32, so X is the 32-byte u-coordinate.
         let header_size = 8;
-        let cb_key = u32::from_le_bytes(blob[4..8].try_into().unwrap()) as usize;
-        if blob.len() < header_size + cb_key {
+        let encoded_size = blob
+            .get(4..8)
+            .ok_or_else(|| "X25519 public key blob missing header".to_string())?;
+        let encoded_size = encoded_size
+            .try_into()
+            .map_err(|_| "Invalid X25519 public key size".to_string())?;
+        let cb_key = u32::from_le_bytes(encoded_size) as usize;
+        if cb_key != 32 || blob.len() < header_size + cb_key {
             return Err(format!("X25519 public key blob too small: {}", blob.len()));
         }
 

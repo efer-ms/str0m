@@ -2021,6 +2021,7 @@ dependencies = [
  "subtle",
  "swift-rs",
  "time",
+ "tracing",
  "x509-cert",
  "zeroize",
 ]

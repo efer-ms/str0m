@@ -3,6 +3,7 @@
 use dimpl::crypto::Buf;
 use dimpl::crypto::{ActiveKeyExchange, NamedGroup, SupportedKxGroup};
 use dimpl::{CryptoError, CryptoOperation};
+use std::sync::OnceLock;
 
 use windows::Win32::Security::Cryptography::BCRYPT_ALG_HANDLE;
 use windows::Win32::Security::Cryptography::BCRYPT_ECCPUBLIC_BLOB;
@@ -307,41 +308,40 @@ impl SupportedKxGroup for P384 {
 }
 
 pub(super) fn kx_groups() -> &'static [&'static dyn SupportedKxGroup] {
-    use std::sync::atomic::AtomicBool;
-    use std::sync::atomic::Ordering::Relaxed;
-
-    // Cache successful key-generation probes, not keys or transient failures.
-    fn available(cached: &AtomicBool, probe: impl FnOnce() -> bool) -> bool {
-        if cached.load(Relaxed) {
-            return true;
-        }
-        let supported = probe();
-        if supported {
-            cached.store(true, Relaxed);
-        }
-        supported
-    }
-
-    static X25519: AtomicBool = AtomicBool::new(false);
-    static MLKEM768: AtomicBool = AtomicBool::new(false);
-    let x25519 = available(&X25519, || {
-        super::x25519::KX_GROUP_X25519
-            .start_exchange(Buf::new())
-            .is_ok()
-    });
-    let mlkem = x25519 && available(&MLKEM768, super::x25519_mlkem768::mlkem_available);
-    groups_for_capabilities(x25519, mlkem)
+    static AVAILABLE: OnceLock<Vec<&'static dyn SupportedKxGroup>> = OnceLock::new();
+    AVAILABLE.get_or_init(|| filter_groups(check_exchange))
 }
 
-fn groups_for_capabilities(x25519: bool, mlkem: bool) -> &'static [&'static dyn SupportedKxGroup] {
-    if !x25519 {
-        static EC_GROUPS: &[&dyn SupportedKxGroup] = &[&KX_GROUP_P384, &KX_GROUP_P256];
-        return EC_GROUPS;
-    }
-    if !mlkem {
-        return &ALL_KX_GROUPS[1..];
-    }
+fn filter_groups(
+    mut check: impl FnMut(&dyn SupportedKxGroup) -> Result<(), CryptoError>,
+) -> Vec<&'static dyn SupportedKxGroup> {
     ALL_KX_GROUPS
+        .iter()
+        .copied()
+        .filter(|group| check(*group).is_ok())
+        .collect()
+}
+
+fn check_exchange(group: &dyn SupportedKxGroup) -> Result<(), CryptoError> {
+    let client = group.start_exchange(Buf::new())?;
+    let mut server_public = Buf::new();
+    let mut server_secret = Buf::new();
+    if group.name() == NamedGroup::X25519MLKEM768 {
+        group.complete_exchange(client.pub_key(), &mut server_public, &mut server_secret)?;
+    } else {
+        let server = group.start_exchange(Buf::new())?;
+        server_public.extend_from_slice(server.pub_key());
+        server.complete(client.pub_key(), &mut server_secret)?;
+    }
+    let mut client_secret = Buf::new();
+    client.complete(&server_public, &mut client_secret)?;
+    let matching_secrets = client_secret.as_ref() == server_secret.as_ref();
+    if client_secret.is_empty() || !matching_secrets {
+        return Err(CryptoError::OperationFailed(
+            CryptoOperation::CompleteKeyExchange,
+        ));
+    }
+    Ok(())
 }
 
 static ALL_KX_GROUPS: &[&dyn SupportedKxGroup] = &[
@@ -360,23 +360,45 @@ mod capability_tests {
     use super::*;
 
     #[test]
-    fn missing_primitives_leave_only_usable_groups() {
-        let names = |x25519, mlkem| {
-            groups_for_capabilities(x25519, mlkem)
+    fn unavailable_groups_are_removed_without_reordering() {
+        for unavailable in ALL_KX_GROUPS {
+            let mut checked = Vec::new();
+            let groups = filter_groups(|group| {
+                checked.push(group.name());
+                if group.name() == unavailable.name() {
+                    return Err(CryptoError::UnsupportedKeyExchangeGroup(group.name()));
+                }
+                Ok(())
+            });
+            let names: Vec<_> = groups.iter().map(|group| group.name()).collect();
+            let all: Vec<_> = ALL_KX_GROUPS.iter().map(|group| group.name()).collect();
+            let expected: Vec<_> = all
                 .iter()
-                .map(|group| group.name())
-                .collect::<Vec<_>>()
-        };
-        let ec = [NamedGroup::Secp384r1, NamedGroup::Secp256r1];
-        assert_eq!(names(false, true), ec);
-        assert_eq!(names(false, false), ec);
-
-        let mut classical = ec.to_vec();
-        if !cfg!(feature = "fips140") {
-            classical.insert(0, NamedGroup::X25519);
+                .copied()
+                .filter(|name| *name != unavailable.name())
+                .collect();
+            assert_eq!(names, expected);
+            assert_eq!(checked, all);
         }
-        assert_eq!(names(true, false), classical);
-        classical.insert(0, NamedGroup::X25519MLKEM768);
-        assert_eq!(names(true, true), classical);
+        assert!(
+            filter_groups(|group| Err(CryptoError::UnsupportedKeyExchangeGroup(group.name())))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn cached_groups_complete_operational_exchanges() {
+        let expected: Vec<_> = ALL_KX_GROUPS
+            .iter()
+            .copied()
+            .filter(|group| check_exchange(*group).is_ok())
+            .map(|group| group.name())
+            .collect();
+        let names: Vec<_> = kx_groups().iter().map(|group| group.name()).collect();
+        assert_eq!(names, expected);
+        assert!(std::ptr::eq(kx_groups(), kx_groups()));
+        for group in kx_groups() {
+            check_exchange(*group).unwrap();
+        }
     }
 }

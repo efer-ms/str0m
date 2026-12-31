@@ -7,8 +7,66 @@ use dimpl::crypto::{Buf, Dtls13CipherSuite, TmpBuf};
 use dimpl::{CryptoError, CryptoOperation};
 
 use crate::platform_crypto;
+use std::sync::OnceLock;
 
 const AES_GCM_TAG_LEN: usize = 16;
+
+pub(super) fn cipher_suites() -> &'static [&'static dyn SupportedDtls12CipherSuite] {
+    static AVAILABLE: OnceLock<Vec<&'static dyn SupportedDtls12CipherSuite>> = OnceLock::new();
+    AVAILABLE.get_or_init(|| {
+        super::availability::filter(ALL_CIPHER_SUITES, |suite| {
+            check_hash(suite.hash_algorithm())?;
+            let key = vec![0; suite.key_lengths().1];
+            check_aead(suite.create_cipher(&key)?)
+        })
+    })
+}
+
+fn check_hash(algorithm: HashAlgorithm) -> Result<(), CryptoError> {
+    use dimpl::crypto::HmacProvider;
+
+    match algorithm {
+        HashAlgorithm::SHA256 => check_digest::<32>()?,
+        HashAlgorithm::SHA384 => check_digest::<48>()?,
+        _ => return Err(CryptoError::UnsupportedHmacHash(algorithm)),
+    }
+    super::hmac::HMAC_PROVIDER.hmac(algorithm, b"key", b"probe", &mut [0; 64])?;
+    Ok(())
+}
+
+fn check_digest<const N: usize>() -> Result<(), CryptoError> {
+    let mut hash = platform_crypto::Hash::<N>::try_new()
+        .map_err(|_| CryptoError::OperationFailed(CryptoOperation::ComputeHmac))?;
+    hash.update(b"probe");
+    let _ = hash.snapshot();
+    Ok(())
+}
+
+fn check_aead(mut cipher: Box<dyn Cipher>) -> Result<(), CryptoError> {
+    let mut buf = Buf::new();
+    buf.extend_from_slice(b"probe");
+    cipher.encrypt(&mut buf, Aad([0; 13].into()), Nonce([0; 12]))?;
+    let mut bytes = buf.as_ref().to_vec();
+    let mut plaintext = TmpBuf::new(&mut bytes);
+    cipher.decrypt(&mut plaintext, Aad([0; 13].into()), Nonce([0; 12]))?;
+    if plaintext.as_ref() != b"probe" {
+        return Err(CryptoError::OperationFailed(CryptoOperation::Decrypt));
+    }
+    Ok(())
+}
+
+pub(super) fn dtls13_cipher_suites() -> &'static [&'static dyn SupportedDtls13CipherSuite] {
+    static AVAILABLE: OnceLock<Vec<&'static dyn SupportedDtls13CipherSuite>> = OnceLock::new();
+    AVAILABLE.get_or_init(|| {
+        super::availability::filter(ALL_DTLS13_CIPHER_SUITES, |suite| {
+            check_hash(suite.hash_algorithm())?;
+            let key = vec![0; suite.key_len()];
+            check_aead(suite.create_cipher(&key)?)?;
+            platform_crypto::aes_ecb_round(&key, &[0; 16], &mut [0; 16])
+                .map_err(|_| CryptoError::OperationFailed(CryptoOperation::Encrypt))
+        })
+    })
+}
 
 /// AES-GCM cipher implementation using CryptoKit.
 struct AesGcm {
@@ -131,7 +189,7 @@ static AES_128_GCM_SHA256: Aes128GcmSha256 = Aes128GcmSha256;
 static AES_256_GCM_SHA384: Aes256GcmSha384 = Aes256GcmSha384;
 
 pub(super) static ALL_CIPHER_SUITES: &[&dyn SupportedDtls12CipherSuite] =
-    &[&AES_128_GCM_SHA256, &AES_256_GCM_SHA384];
+    &[&AES_256_GCM_SHA384, &AES_128_GCM_SHA256];
 
 /// TLS_AES_128_GCM_SHA256 cipher suite (TLS 1.3 / DTLS 1.3).
 #[derive(Debug)]
@@ -207,7 +265,7 @@ static TLS13_AES_256_GCM_SHA384: Tls13Aes256GcmSha384 = Tls13Aes256GcmSha384;
 
 /// All supported DTLS 1.3 cipher suites.
 pub(super) static ALL_DTLS13_CIPHER_SUITES: &[&dyn SupportedDtls13CipherSuite] =
-    &[&TLS13_AES_128_GCM_SHA256, &TLS13_AES_256_GCM_SHA384];
+    &[&TLS13_AES_256_GCM_SHA384, &TLS13_AES_128_GCM_SHA256];
 
 /// AES-ECB single block encryption for record number protection.
 fn aes_ecb_encrypt(key: &[u8], input: &[u8; 16]) -> [u8; 16] {
@@ -219,6 +277,32 @@ fn aes_ecb_encrypt(key: &[u8], input: &[u8; 16]) -> [u8; 16] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn advertised_suites_work_and_prefer_aes256() {
+        assert_eq!(cipher_suites().len(), 2);
+        assert_eq!(dtls13_cipher_suites().len(), 2);
+        assert_eq!(cipher_suites()[0].key_lengths().1, 32);
+        assert_eq!(dtls13_cipher_suites()[0].key_len(), 32);
+        for suite in cipher_suites() {
+            check_hash(suite.hash_algorithm()).unwrap();
+            check_aead(
+                suite
+                    .create_cipher(&vec![0; suite.key_lengths().1])
+                    .unwrap(),
+            )
+            .unwrap();
+        }
+        for suite in dtls13_cipher_suites() {
+            check_hash(suite.hash_algorithm()).unwrap();
+            let key = vec![0; suite.key_len()];
+            check_aead(suite.create_cipher(&key).unwrap()).unwrap();
+            assert_ne!(
+                suite.encrypt_sn(&key, &[0; 16]),
+                suite.encrypt_sn(&key, &[1; 16])
+            );
+        }
+    }
 
     fn aad() -> Aad {
         let mut aad = Aad(Default::default());

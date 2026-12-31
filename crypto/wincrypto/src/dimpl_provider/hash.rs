@@ -28,6 +28,17 @@ impl HashProvider for WinCngHashProvider {
 
 pub(super) static HASH_PROVIDER: WinCngHashProvider = WinCngHashProvider;
 
+pub(super) fn check_hash(algorithm: HashAlgorithm) -> Result<(), WinCryptoError> {
+    let kind = match algorithm {
+        HashAlgorithm::SHA256 => HashKind::Sha256,
+        HashAlgorithm::SHA384 => HashKind::Sha384,
+        _ => return Err("Unsupported hash algorithm".into()),
+    };
+    let mut context = WinCngHashContext::new(kind);
+    context.data.extend_from_slice(b"probe");
+    context.try_finalize_snapshot().map(|_| ())
+}
+
 #[derive(Clone, Copy)]
 enum HashKind {
     Sha256,
@@ -66,6 +77,10 @@ impl WinCngHashContext {
     }
 
     fn finalize_snapshot(&self) -> Vec<u8> {
+        self.try_finalize_snapshot().expect("hash snapshot")
+    }
+
+    fn try_finalize_snapshot(&self) -> Result<Vec<u8>, WinCryptoError> {
         let mut hash = vec![0u8; self.hash_len()];
         let alg_handle = match self.kind {
             HashKind::Sha256 => BCRYPT_SHA256_ALG_HANDLE,
@@ -86,16 +101,13 @@ impl WinCngHashContext {
                 None,
                 None,
                 0,
-            ))
-            .expect("hash creation");
+            ))?;
 
-            WinCryptoError::from_ntstatus(BCryptHashData(*hash_handle, &self.data, 0))
-                .expect("hash data");
+            WinCryptoError::from_ntstatus(BCryptHashData(*hash_handle, &self.data, 0))?;
 
-            WinCryptoError::from_ntstatus(BCryptFinishHash(*hash_handle, &mut hash, 0))
-                .expect("hash finish");
+            WinCryptoError::from_ntstatus(BCryptFinishHash(*hash_handle, &mut hash, 0))?;
         }
-        hash
+        Ok(hash)
     }
 }
 

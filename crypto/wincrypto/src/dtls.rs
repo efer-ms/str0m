@@ -34,8 +34,17 @@ impl DtlsProvider for WinCryptoDtlsProvider {
             private_key: cert.private_key.clone(),
         };
 
+        let srtp_profiles = crate::dimpl_provider::srtp::profiles();
+        if srtp_profiles.is_empty() {
+            return Err(CryptoError::Other(
+                "No Windows CNG SRTP profiles are available".into(),
+            ));
+        }
+
         // ICE verifies return routability before DTLS, making server cookies redundant.
-        let mut builder = Config::builder().use_server_cookie(false);
+        let mut builder = Config::builder()
+            .use_server_cookie(false)
+            .srtp_profiles(srtp_profiles);
         if let Some(mtu) = mtu {
             builder = builder.mtu(mtu);
         }
